@@ -8,7 +8,10 @@
 //! directories. A Receive Location logs in, lists a directory and hands each
 //! file back unread: the runtime reads its transfer as it asks, and the file
 //! is deleted only when the receive cycle accepted it; a Send Location logs
-//! in and stores. Either may instead accept clients directly
+//! in and stores each Message under the name the file family names it by
+//! (`transport::file_name::Naming`; ADR-0024, amendment 2026-12-02): the
+//! name it was received under, else its `name` pattern or the identifier.
+//! Either may instead accept clients directly
 //! through [`Session`], one client's worth of server over one directory,
 //! which admits a login only where the check it is handed admits it
 //! (`net::login::Check`) and refuses anonymous FTP.
@@ -83,6 +86,8 @@ use transport::claim::{Claimant, Claiming, Held, Site, Sited};
 #[cfg(feature = "default")]
 use transport::error::Result;
 #[cfg(feature = "default")]
+use transport::file_name::Naming;
+#[cfg(feature = "default")]
 use transport::socket;
 #[cfg(feature = "default")]
 use transport::{
@@ -108,6 +113,8 @@ pub struct FtpTransport {
     secret: Option<transport::Secured>,
     /// The directory it lists and stores in, where the address names one.
     directory: Option<String>,
+    /// How a send names the file it stores: its Location's `name` pattern.
+    naming: Naming,
     timeout: Option<Duration>,
     /// The control connections a send stores on and a receive retrieves on,
     /// logged in once per server and kept, shared with what a receive
@@ -132,6 +139,7 @@ impl FtpTransport {
             login: None,
             secret: None,
             directory: None,
+            naming: Naming::default(),
             timeout: None,
             controls: Pool::new(),
             claiming: Claiming::new(Claimant::process()),
@@ -222,7 +230,8 @@ impl FtpTransport {
     }
 
     /// Where a target names the server and file itself — `ftp://host/name`
-    /// — or is a name alone on this transport's server.
+    /// — or is a name alone on this transport's server; the empty target, a
+    /// Send Location's, names its server alone.
     fn resolve<'a>(&'a self, target: &'a str) -> (String, &'a str) {
         Target::under(Self::SCHEMES, target).map_or((self.server.clone(), target), |named| {
             let server = net::authority::with_default_port(named.authority(), PORT);
@@ -287,11 +296,13 @@ impl Transport for FtpTransport {
     }
 
     /// STOR on the control connection kept for the server, logged in on
-    /// the first send to it; the data connection is the transfer's own.
+    /// the first send to it; the data connection is the transfer's own. The
+    /// file is named as the file family names one ([`Naming::placed`]), in
+    /// the folder a target names, kept as a path from where the send lands
+    /// — the Location's directory on its own server — or there.
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
-        let (server, given) = self.resolve(target);
-        let given = given.rsplit('/').next().unwrap_or(given);
-        let name = &transport::file_name::file_name(&outgoing, None, given, &server)?;
+        let (server, path) = self.resolve(target);
+        let name = &self.naming.placed(&outgoing, path, "", &server)?;
         self.controls.exchange(
             server.as_str(),
             || self.connect_to(&server).map(Control::new),
@@ -336,6 +347,13 @@ impl Configured for FtpTransport {
         address
     }
 
+    /// The empty target: the server and directory the address names, each
+    /// Message a file there named as it says (ADR-0024, amendment
+    /// 2026-12-02).
+    fn own_target(_address: &str) -> &str {
+        transport::destination::OWN
+    }
+
     fn timeout_kept(&mut self) -> Option<&mut dyn transport::configured::TimeoutKept> {
         Some(&mut self.timeout)
     }
@@ -360,6 +378,7 @@ impl Configured for FtpTransport {
         {
             transport = transport.in_directory(directory);
         }
+        transport.naming = Naming::read(settings);
         Ok(transport)
     }
 
@@ -536,6 +555,67 @@ mod tests {
         assert_eq!(arrived[1].bytes, b"");
         assert!(arrived[1].origin_uri.ends_with("/2.edi"));
         assert!(session.files().is_empty(), "deleted after retrieve");
+    }
+
+    /// Two Messages sent to one Location are stored as two files under
+    /// their own names, one carrying none under the Location's pattern, and
+    /// a folder a target names is kept, bare or under the scheme; held bytes
+    /// sent to the Location's own target name nothing, and are refused
+    /// before the server is reached (ADR-0024, amendment 2026-12-02).
+    #[test]
+    fn each_message_is_stored_under_its_own_name_and_a_folder_named_is_kept() {
+        use transport::file_name::received_as;
+        use xcore::settings::Given;
+        let far_end = FtpTransport::new("127.0.0.1:0").timing_out_after(secs(2));
+        let (listener, address) = far_end.bind().expect("binding");
+        let given = [(
+            "name".to_string(),
+            Given::Text("order-{message}.edi".to_string()),
+        )];
+        let location = format!("ftp://{address}");
+        let near = FtpTransport::open(&location, Applies::Send, &given)
+            .expect("built")
+            .logging_in(crate::fixture::login())
+            .timing_out_after(secs(2));
+        let refused = near
+            .send(FtpTransport::own_target(&location), b"held")
+            .expect_err("names nothing");
+        assert!(refused.message.contains("names no file"), "{refused}");
+        let message = "0199f0a1-7c2e";
+        let sender = std::thread::spawn(move || {
+            for name in [Some("1.edi"), Some("2.edi"), None] {
+                let context = received_as(name);
+                let body = name.unwrap_or("patterned").as_bytes();
+                let outgoing = transport::Outgoing::held(body).carrying(&context);
+                near.send_from(
+                    FtpTransport::own_target(&location),
+                    outgoing.of_message(message),
+                )?;
+            }
+            near.send("out/3.edi", b"3.edi")?;
+            near.send(&format!("{location}/out/4.edi"), b"4.edi")
+        });
+        let mut session = far_end
+            .accept_one(&listener, crate::fixture::check())
+            .expect("accepting");
+        let stored: Vec<transport::Taken> = (0..5)
+            .map(|_| session.next_store().expect("stored").expect("one"))
+            .collect();
+        sender.join().expect("thread").expect("sent");
+        let patterned = format!("order-{message}.edi");
+        let expected = [
+            ("1.edi", "1.edi"),
+            ("2.edi", "2.edi"),
+            (patterned.as_str(), "patterned"),
+            ("out/3.edi", "3.edi"),
+            ("out/4.edi", "4.edi"),
+        ];
+        for (taken, (name, bytes)) in stored.iter().zip(expected) {
+            let written = format!("/{name}");
+            assert!(taken.origin_uri.ends_with(&written), "{}", taken.origin_uri);
+            assert_eq!(taken.bytes, bytes.as_bytes());
+        }
+        assert_eq!(session.files().len(), 5, "none written over another");
     }
 
     #[test]

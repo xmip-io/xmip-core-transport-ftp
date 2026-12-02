@@ -28,9 +28,22 @@ With the `tls` feature, `FtpTransport::secured` with the estate's `tls::ClientSe
 
 A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/IlleNilsson/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
 
+## What a send writes
+
+A Send Location names the empty target (`Configured::own_target`, `transport::destination::OWN`): the server and directory its address names, which the kept control connection changes to (`CWD`). Each Message is stored there as one file, named as the file family names a file, written once in the transport capability (`transport::file_name::Naming::placed`; ADR-0024, amendment 2026-12-02): the name the Message was received under, `file.name` in its context; where it carries none, the Send Location's `name` pattern, `{message}` in it the Message's identifier; or the identifier alone. A name naming a path rather than a file (`..`, `C:x`) is refused in words, permanently, and nothing is stored. A test or a tool that sends bytes it holds names the file itself, a name alone or `ftp://host:21/name`; a folder it names, `out/order.edi` or `ftp://host:21/out/order.edi`, is kept, a path from where the send lands — the Location's directory on its own server, where the login lands on another — which `STOR` takes and which must exist there. Until 2026-12-02 a Send Location had no pattern, a Message carrying no `file.name` was named by its identifier alone, and a folder a target named was dropped, its file stored where the send landed.
+
+```toml
+[[applications.send_ports]]
+name = "Billing"
+address = "ftp://xmip@files.example:21/billing"   # billing/order-1001.edi, for order-1001.edi dropped in
+secret = "billing-ftp"
+[applications.send_ports.settings]
+name = "order-{message}.edi"     # billing/order-<identifier>.edi, for one received otherwise
+```
+
 ## The declaration
 
-What a Location of this technology is configured with is two `const`s in its `declaration` module, `src/declaration.rs`, beside the code, which `Configured` reads (ADR-0064, amendment 2026-11-26): `declaration::SETTINGS`, `timeout` and `tls_name`, and `SCHEMES`, `ftp` and `ftps`. Built with its `declaration` feature alone (`--no-default-features --features declaration`), the crate is those and nothing more: its code and every crate the code is built on are behind the default feature, and `tls`, which is code, turns the default on with it. So the library the surfaces load carries it without the code, through the gathering crate xmip-core-declaration (open problem 48), and the language server and the desktop suggest and check an FTP Location's settings though no node in their process loaded the technology. `test/Declaration.Test.ps1` in the estate holds that the declaration builds nothing the transport capability does not.
+What a Location of this technology is configured with is two `const`s in its `declaration` module, `src/declaration.rs`, beside the code, which `Configured` reads (ADR-0064, amendment 2026-11-26): `declaration::SETTINGS`, `timeout`, `tls_name` and the capability's `name` (`transport::file_name::PATTERN`), and `SCHEMES`, `ftp` and `ftps`. Built with its `declaration` feature alone (`--no-default-features --features declaration`), the crate is those and nothing more: its code and every crate the code is built on are behind the default feature, and `tls`, which is code, turns the default on with it. So the library the surfaces load carries it without the code, through the gathering crate xmip-core-declaration (open problem 48), and the language server and the desktop suggest and check an FTP Location's settings though no node in their process loaded the technology. `test/Declaration.Test.ps1` in the estate holds that the declaration builds nothing the transport capability does not.
 
 ## Verification
 
@@ -39,4 +52,4 @@ The included workflow is manual-only and calls the versioned shared workflow at
 
 ## The address alone
 
-A Location is entered by its address (ADR-0064, amendment 2026-10-28): `ftp://user@host:21/dir` or `ftps://user@host/dir`; an address without a scheme is a path, the file transport's, though `FtpTransport::open` still takes `host:21` bare where code builds it. The scheme says FTPS, the user part who logs in — no one where it names none, which a server that checks who logs in refuses, the password the secret the Location names (`secret = "<name>"`, set with `Set-XmipSecret`) — the port is 21 where it names none (`PORT`), and the path the directory a Location lists and stores in (`CWD`). The `user`, `tls` and `delete_after_retrieve` settings are deleted; `timeout` and `tls_name` remain.
+A Location is entered by its address (ADR-0064, amendment 2026-10-28): `ftp://user@host:21/dir` or `ftps://user@host/dir`; an address without a scheme is a path, the file transport's, though `FtpTransport::open` still takes `host:21` bare where code builds it. The scheme says FTPS, the user part who logs in — no one where it names none, which a server that checks who logs in refuses, the password the secret the Location names (`secret = "<name>"`, set with `Set-XmipSecret`) — the port is 21 where it names none (`PORT`), and the path the directory a Location lists and stores in (`CWD`). The `user`, `tls` and `delete_after_retrieve` settings are deleted; `timeout` and `tls_name` remain, and a Send Location's `name` pattern is taken since 2026-12-02.

@@ -8,7 +8,8 @@ use xcore::settings::{Applies, Kind, Presence, Setting, Settings};
 /// Location logs in, as whom — no one where it names none, which a server
 /// that checks who logs in refuses — and where it lists and stores.
 /// `ftps://` is FTPS: `AUTH TLS` on the control connection and `PROT P` on
-/// every transfer (RFC 4217).
+/// every transfer (RFC 4217). A Send Location's `name` is the capability's
+/// pattern (`transport::file_name::PATTERN`).
 pub const SETTINGS: &Settings = &Settings {
     technology: env!("CARGO_PKG_NAME"),
     settings: &[
@@ -26,6 +27,7 @@ pub const SETTINGS: &Settings = &Settings {
                       address's host when left out.",
             applies: Applies::Both,
         },
+        transport::file_name::PATTERN,
     ],
 };
 
