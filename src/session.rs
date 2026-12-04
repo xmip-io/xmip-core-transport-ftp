@@ -5,7 +5,8 @@
 //! Not an FTP server. One session serves one client over a directory kept
 //! in memory ([`Store`]), which several sessions may share
 //! ([`Session::sharing`], and `serving.rs` for a listener's every client):
-//! what is stored is handed up as a Stream, what is there is served to
+//! what is stored is handed up as a Stream — a sent file as it is renamed
+//! into place (`session/arrival.rs`) — what is there is served to
 //! `RETR`, `NLST` and `MLSD`, its length to `SIZE` and its write to `MDTM`
 //! (RFC 3659), and `MKD`, `RMD`, `RNFR`, `RNTO` and `DELE` change it as the
 //! claim needs (ADR-0024, amendment 2026-10-13). Given a certificate it
@@ -35,6 +36,7 @@ use crate::reply::format;
 use crate::store::Store;
 use crate::wire::{Data, Line};
 
+mod arrival;
 mod login;
 
 use login::BEFORE_LOGIN;
@@ -181,7 +183,16 @@ impl Session {
                 "AUTH" => self.authenticate()?,
                 "PBSZ" => self.reply(200, "PBSZ=0")?,
                 "PROT" => self.protect(&argument)?,
-                "STOR" => return self.store(&argument).map(Some),
+                "STOR" | "RNTO" => {
+                    let arrived = if verb == "STOR" {
+                        self.store(&argument)?
+                    } else {
+                        self.rename_to(&argument)?
+                    };
+                    if arrived.is_some() {
+                        return Ok(arrived);
+                    }
+                }
                 "RETR" => {
                     if self.retrieve(&argument)? {
                         return Ok(Some(Event::Retrieved(argument)));
@@ -225,11 +236,6 @@ impl Session {
                 self.reply(350, "ready for the new name")
             }
             "RNFR" => self.reply(550, "no such file"),
-            "RNTO" => match self.renaming.take() {
-                Some(from) if self.store.rename(&from, &argument) => self.reply(250, "renamed"),
-                Some(_) => self.reply(553, "the new name is taken, or the file is gone"),
-                None => self.reply(503, "RNFR first"),
-            },
             _ => self.reply(502, "not implemented"),
         }
     }
@@ -301,24 +307,6 @@ impl Session {
         }
         let _ = self.protected;
         Ok(Data::plain(stream))
-    }
-
-    fn store(&mut self, name: &str) -> Result<Event> {
-        if self.passive.is_none() {
-            self.reply(425, "use PASV first")?;
-            return Err(protocol_error("a STOR without PASV"));
-        }
-        self.reply(150, "ok to send data")?;
-        let mut data = self.data()?;
-        let bytes = read::to_end(&mut data, net::MAX_BODY)?;
-        drop(data);
-        // Whole or not at all: nothing lists it half stored.
-        self.store.write(name, bytes.clone());
-        self.reply(226, "transfer complete")?;
-        Ok(Event::Stored(Taken::new(
-            format!("ftp://{}/{name}", self.peer),
-            bytes,
-        )))
     }
 
     fn retrieve(&mut self, name: &str) -> Result<bool> {

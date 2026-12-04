@@ -158,15 +158,20 @@ impl Client {
     }
 
     /// Store `outgoing`'s body as `name` in the current directory, written
-    /// to the data connection as it is read, never whole in memory.
+    /// to the data connection as it is read, never whole in memory. A send
+    /// stores it beside its target and renames it over it
+    /// ([`Self::place`]).
     ///
     /// # Errors
-    /// Where the server refused the store or the data connection broke.
+    /// Where the server refused the store, or the body or the data
+    /// connection broke.
     pub fn store(&mut self, name: &str, outgoing: &transport::Outgoing<'_>) -> Result<()> {
         let mut data = self.opened(&format!("STOR {name}"), "the store")?;
-        outgoing.write_to(&mut data)?;
-        data.finish()?;
-        self.completion("the store")
+        let written = outgoing.write_to(&mut data).and_then(|_| data.finish());
+        // Its completion read either way, so the control connection stays
+        // in step and what a failed store left can be deleted.
+        let completed = self.completion("the store");
+        written.and(completed)
     }
 
     /// Start retrieving `name` from the current directory: the data

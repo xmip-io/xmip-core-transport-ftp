@@ -10,7 +10,9 @@
 //! is deleted only when the receive cycle accepted it; a Send Location logs
 //! in and stores each Message under the name the file family names it by
 //! (`transport::file_name::Naming`; ADR-0024, amendment 2026-12-02): the
-//! name it was received under, else its `name` pattern or the identifier.
+//! name it was received under, else its `name` pattern or the identifier,
+//! stored beside it and renamed into place once whole ([`placing`]), so a
+//! Party's poller never takes it half stored.
 //! Either may instead accept clients directly
 //! through [`Session`], one client's worth of server over one directory,
 //! which admits a login only where the check it is handed admits it
@@ -51,6 +53,8 @@ mod fixture;
 pub mod listing;
 #[cfg(feature = "default")]
 mod loopback;
+#[cfg(feature = "default")]
+pub mod placing;
 #[cfg(feature = "default")]
 pub mod reply;
 #[cfg(feature = "tls")]
@@ -307,15 +311,22 @@ impl Transport for FtpTransport {
     /// the first send to it; the data connection is the transfer's own. The
     /// file is named as the file family names one ([`Naming::placed`]), in
     /// the folder a target names, kept as a path from where the send lands
-    /// — the Location's directory on its own server — or there.
+    /// — the Location's directory on its own server — or there. It is
+    /// stored beside its target and renamed over it once whole and kept
+    /// ([`Client::place`]).
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
         let (server, path) = self.resolve(target);
         let name = &self.naming.placed(&outgoing, path, "", &server)?;
+        let claimant = self.claiming.claimant();
         self.controls.exchange(
             server.as_str(),
             || self.connect_to(&server).map(Control::new),
-            |control| control.with(|client| client.store(name, &outgoing)),
+            |control| control.with(|client| client.place(claimant, name, &outgoing)),
         )
+    }
+
+    fn holds_back(&self) -> Option<&'static str> {
+        Some("the file is stored beside its target and renamed into place once kept")
     }
 
     /// The file family's claim, in FTP's words (ADR-0024, amendment
@@ -731,11 +742,14 @@ mod tests {
             events.push(event);
         }
         assert_eq!(receiver.join().expect("thread").expect("received"), 0);
+        // The send deletes the refused file as it renames its own over it,
+        // where the server refuses a rename onto it (`placing.rs`); a
+        // refusal deletes nothing.
         assert!(
             !events
                 .iter()
-                .any(|event| matches!(event, Event::Deleted(_))),
-            "nothing deleted: {events:?}"
+                .any(|event| matches!(event, Event::Deleted(name) if name != "1.edi")),
+            "nothing claimed deleted: {events:?}"
         );
         assert_eq!(
             session.files().get("1.edi").map(Vec::as_slice),
