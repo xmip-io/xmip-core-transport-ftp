@@ -1,6 +1,6 @@
 # xmip-core-transport-ftp
 
-FTP transport: one file is one Stream, its name beside it; a Location lists, claims and retrieves, or stores, in passive binary mode, or serves clients directly. RFC 959; FTPS (RFC 4217) behind the `tls` feature. A technology of [xmip-core-transport](https://github.com/IlleNilsson/xmip-core-transport).
+FTP transport: one file is one Stream, its name beside it; a Location lists, claims and retrieves, or stores, in passive binary mode, or serves clients directly. RFC 959; FTPS (RFC 4217) behind the `tls` feature. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
 A Send Location stores on a control connection logged in once per server and kept (`transport::Pool`); the data connection is each transfer's own, which is how stream mode ends a file. The login is the transport capability's `Login`: the address's user with the password the Location's secret holds, and nothing where it names neither, which Xmip's server refuses. A send presents, before the Location's own secret, the identity ADR-0019 clause 3 (amendment 2026-12-03) hands it (`Configured::FRAMES`: `Login`, `Certificate`, which `authenticate/password` and `authenticate/mutual-tls` present; amendment 2026-12-04): a Party's password logs in as the user its identity's value names rather than the address's. Until 2026-11-01 a Location naming no user logged in as `anonymous` (`anonymous()`, deleted). Until 2026-09-27 every store logged in and quit. A store writes the Message to its data connection as it is read from the Ledger, a piece at a time, never whole in memory (`Sending::Streamed`, 2026-10-19), and a receive claims no more files of a listing than the runtime has room for, the rest left for the next listing.
 
@@ -26,7 +26,7 @@ With the `tls` feature, `FtpTransport::secured` with the estate's `tls::ClientSe
 
 `Session` serves one client over a directory held in memory (`Store`), with `MKD`, `RMD`, `RNFR`, `RNTO`, `DELE`, `MLSD`, `SIZE` and `MDTM` as the claim needs, and FTPS where it is given a certificate. It links no authenticator — identity presentation is not a transport's (`architecture.toml`) — and is handed the check a login is asked of (`net::login::Check`; `Session::accept`, `Session::serving`, `serving` and `FtpTransport::accept_one` each take one): `PASS` is answered 230 only where the check admits the user `USER` named, `anonymous` and `ftp` are refused before any check is asked, and every command but `USER`, `PASS`, `AUTH`, `PBSZ`, `PROT`, `NOOP` and `QUIT` is answered 530 until a login is admitted. The loopback logs in as `xmip` with a password it mints and checks that one login (`net::login::only`); the System Tests' far ends ask `authenticate/password`. Until 2026-11-01 any `PASS` was answered 230 (open problem 59; ADR-0019, amendment 2026-11-01). `serving` serves every client a listener accepts at once over one shared `Store` (`transport::concurrent`): what several receiving nodes race at, as the System Tests' drop box does.
 
-A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/IlleNilsson/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
+A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
 
 ## What a send writes
 
@@ -48,7 +48,7 @@ What a Location of this technology is configured with is two `const`s in its `de
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.
 
 ## The address alone
 

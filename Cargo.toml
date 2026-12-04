@@ -3,7 +3,7 @@ name = "xmip-core-transport-ftp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-ftp"
+repository = "https://github.com/xmip-io/xmip-core-transport-ftp"
 description = "FTP transport: one file is one Stream, its name beside it; a Location lists and retrieves, or stores, in passive binary mode, or accepts clients directly. RFC 959. A xmip-core-transport technology."
 publish.workspace = true
 
