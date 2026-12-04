@@ -187,4 +187,59 @@ pub(crate) mod tests {
         assert_eq!(taken.bytes, b"UNB+UNOC");
         assert!(store.files().is_empty(), "accepted, deleted");
     }
+
+    /// A server demanding a client certificate its anchor takes admits a
+    /// Party's `mutual-tls` identity, its certificate read through its
+    /// secret at each login and never said, and refuses a login presenting
+    /// none (ADR-0019, clause 3, amendment 2026-12-03).
+    #[test]
+    fn a_partys_certificate_is_presented_where_the_server_demands_one_and_none_is_refused() {
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        use transport::Transport;
+        use transport::secured::Kept;
+
+        let server = tls::fixture::signed("localhost");
+        let party = tls::fixture::signed("party-x");
+        let kept = Arc::new(Kept::default());
+        kept.set("party-x.tls", xcore::SecretKind::Certificate, &party.1);
+        let secret = server.1.as_bytes();
+        let identity = tls::Identity::from_pem(secret, secret, party.0.as_bytes())
+            .expect("the server's identity");
+        let demanding = Arc::new(identity.server().expect("verifying clients"));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bound");
+        let store = crate::Store::default();
+        let timeout = Some(Duration::from_secs(5));
+        let serving = crate::serving(
+            listener,
+            store.clone(),
+            (timeout, crate::fixture::check()),
+            Some(demanding),
+        )
+        .expect("serving");
+        let checked = tls::ClientSettings::anchored(server.0.as_bytes())
+            .expect("anchored")
+            .named("localhost");
+        let near = || {
+            crate::FtpTransport::new(serving.address())
+                .logging_in(crate::fixture::login())
+                .timing_out_after(Duration::from_secs(5))
+                .secured(checked.clone())
+        };
+        let refused = near()
+            .send("none.edi", b"UNB")
+            .expect_err("no certificate presented");
+        assert!(store.files().is_empty(), "{refused}");
+
+        let presenting = kept.party(
+            "party-x",
+            &[(transport::Frame::Certificate, "CN=party-x", "party-x.tls")],
+        );
+        assert!(!format!("{presenting:?}").contains(&party.1));
+        let near = near().presenting(presenting).expect("kept");
+        near.send("order.edi", b"UNB+UNOC")
+            .expect("stored, the Party's certificate presented");
+        assert_eq!(store.read("order.edi").as_deref(), Some(&b"UNB+UNOC"[..]));
+    }
 }

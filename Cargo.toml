@@ -48,6 +48,9 @@ transport = { workspace = true, features = ["test-support"] }
 # (dogfooding: the node's self-signed source, not a third party's).
 provision = { workspace = true }
 provision_self_signed = { workspace = true }
+# A Party's client certificate and a server's demanding one, each signed by
+# its own key (`tls::fixture::signed`), never a production build.
+tls = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

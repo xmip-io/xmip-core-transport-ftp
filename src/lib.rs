@@ -20,7 +20,9 @@
 //! firewall lets through — and, behind the `tls` feature, FTPS: RFC 4217's
 //! `AUTH TLS` and `PROT P` over the estate's TLS (`xmip-core-library-tls`,
 //! ADR-0033), the control connection and every data connection guarded
-//! ([`FtpTransport::secured`], an `ftps://` address).
+//! ([`FtpTransport::secured`], an `ftps://` address), a client certificate
+//! presented where the server asks for one and the Location is handed one
+//! (`transport::Configured::FRAMES`).
 //!
 //! **A file is taken once it is finished, and by one node** (ADR-0024,
 //! amendment 2026-10-13): the file family's claim, written once in the
@@ -91,7 +93,7 @@ use transport::file_name::Naming;
 use transport::socket;
 #[cfg(feature = "default")]
 use transport::{
-    Arrived, Configured, Directions, Login, NodeStart, Pool, ResourceClaim, Transport,
+    Arrived, Configured, Directions, Login, NodeStart, Pool, Presenting, ResourceClaim, Transport,
 };
 #[cfg(feature = "default")]
 use xcore::settings::Settings;
@@ -108,9 +110,12 @@ pub struct FtpTransport {
     /// Who it logs in as; nothing where it was given no one, which a server
     /// that checks who logs in refuses.
     login: Option<Login>,
-    /// The secret its Location names, whose password the login presents,
-    /// read at each login (ADR-0019, amendment 2026-10-29).
-    secret: Option<transport::Secured>,
+    /// The identity it is handed, read at each login: the password its
+    /// login presents and, over FTPS, the client certificate its
+    /// handshakes present — the Location's own secret, a Party's or Xmip's
+    /// own (ADR-0019, amendment 2026-10-29, and clause 3, amendment
+    /// 2026-12-03).
+    presenting: Option<Presenting>,
     /// The directory it lists and stores in, where the address names one.
     directory: Option<String>,
     /// How a send names the file it stores: its Location's `name` pattern.
@@ -131,13 +136,14 @@ pub struct FtpTransport {
 #[cfg(feature = "default")]
 impl FtpTransport {
     /// Speak to the server at `server`, presenting nothing until
-    /// [`Self::logging_in`] or the secret its Location names.
+    /// [`Self::logging_in`] or the identity it is handed
+    /// ([`Configured::presenting`]).
     #[must_use]
     pub fn new(server: impl Into<String>) -> Self {
         Self {
             server: server.into(),
             login: None,
-            secret: None,
+            presenting: None,
             directory: None,
             naming: Naming::default(),
             timeout: None,
@@ -189,18 +195,20 @@ impl FtpTransport {
     /// Connect to `server` and log in, as FTPS where this transport speaks it,
     /// in the directory its address names where `server` is its own.
     fn connect_to(&self, server: &str) -> Result<Client> {
-        let login = match (&self.login, &self.secret) {
+        let presenting = self.presenting.as_ref();
+        let login = match (&self.login, presenting.and_then(Presenting::password)) {
             (None, None) => None,
-            (login, secret) => Some(transport::secured::logged_in(
+            (login, _) => Some(transport::presenting::logged_in(
                 &login.clone().unwrap_or_default(),
-                secret.as_ref(),
+                presenting,
+                &self.channel(),
                 "ftp",
             )?),
         };
         let login = login.as_ref();
         let connected = cfg_select! {
-            feature = "tls" => match &self.secured {
-                Some(secured) => Client::connect_secured(server, login, self.timeout, secured),
+            feature = "tls" => match self.guard()? {
+                Some(secured) => Client::connect_secured(server, login, self.timeout, &secured),
                 None => Client::connect(server, login, self.timeout),
             },
             _ => Client::connect(server, login, self.timeout),
@@ -392,9 +400,17 @@ impl Configured for FtpTransport {
         Ok(self)
     }
 
-    /// The password the Location's secret holds, read at each login.
-    fn secured_by(mut self, secret: transport::Secured) -> Result<Self> {
-        self.secret = Some(secret);
+    /// A password, the login's, for the user the identity's value names,
+    /// else the address's; and a client certificate, presented by FTPS
+    /// where the server asks for one and passed over by plain FTP, which
+    /// has no handshake to present it in.
+    const FRAMES: &'static [transport::Frame] =
+        &[transport::Frame::Login, transport::Frame::Certificate];
+
+    /// The password and the client certificate the identity it is handed
+    /// holds, read at each login.
+    fn presenting(mut self, presenting: Presenting) -> Result<Self> {
+        self.presenting = Some(presenting);
         Ok(self)
     }
 }
@@ -414,8 +430,37 @@ impl FtpTransport {
                 let secured = name.map_or_else(|| native.clone(), |name| native.clone().named(name));
                 Ok(self.secured(secured))
             }
+
+            /// The FTPS settings a login connects with, where it speaks
+            /// FTPS: presenting the client certificate the identity it is
+            /// handed holds, read now, where the server asks for one.
+            fn guard(&self) -> Result<Option<tls::ClientSettings>> {
+                let Some(secured) = &self.secured else {
+                    return Ok(None);
+                };
+                let framed = self.presenting.as_ref().and_then(|held| {
+                    held.framed(transport::Frame::Certificate)
+                });
+                let Some((held, form)) = framed else {
+                    return Ok(Some(secured.clone()));
+                };
+                let user = self.login.as_ref().map_or("", |login| login.user.as_str());
+                let certificate = held.said(form, user, &self.channel(), "ftp")?;
+                Ok(Some(secured.presenting(certificate.bytes())?))
+            }
+
+            /// The channel a login goes over: one TLS protects under FTPS.
+            fn channel(&self) -> transport::Channel {
+                transport::Channel::protected_if(self.secured.is_some())
+            }
         }
         _ => {
+            /// The channel a login goes over: clear, in a build without TLS.
+            #[allow(clippy::unused_self)]
+            fn channel(&self) -> transport::Channel {
+                transport::Channel::clear()
+            }
+
             /// Plain FTP; `ftps://` refused, since this build carries no TLS.
             fn guarded_as(self, tls: bool, _name: Option<&str>) -> Result<Self> {
                 if tls {
@@ -812,7 +857,7 @@ mod tests {
         let kept = std::sync::Arc::new(Kept::default());
         let near = FtpTransport::new("127.0.0.1:9")
             .logging_in(Login::new("party", ""))
-            .secured_by(kept.secured("partner-x.ftp"))
+            .presenting(kept.presenting("partner-x.ftp"))
             .expect("kept");
         let refused = near.connect().err().expect("not set");
         assert!(
@@ -838,12 +883,12 @@ mod tests {
         kept.set("partner-x.ftp", xcore::SecretKind::Password, &drawn);
         let far_end = FtpTransport::new("127.0.0.1:0").timing_out_after(secs(2));
         let (listener, address) = far_end.bind().expect("binding");
-        let secured = kept.secured("partner-x.ftp");
+        let presenting = kept.presenting("partner-x.ftp");
         let sender = std::thread::spawn(move || {
             let near = FtpTransport::new(address)
                 .logging_in(Login::new("party", ""))
                 .timing_out_after(secs(2))
-                .secured_by(secured)?;
+                .presenting(presenting)?;
             transport::Transport::send(&near, "in.edi", b"UNA")
         });
         let mut session = far_end
@@ -855,6 +900,34 @@ mod tests {
             .join()
             .expect("thread")
             .expect("logged in and stored");
+
+        // A Party's password identity logs in as the user its value names,
+        // never the address's, and is never said (ADR-0019, clause 3,
+        // amendment 2026-12-03).
+        let theirs = Kept::drawn();
+        kept.set("party-x.ftp", xcore::SecretKind::Password, &theirs);
+        let party = kept.party(
+            "party-x",
+            &[(transport::Frame::Login, "party-x-user", "party-x.ftp")],
+        );
+        assert!(!format!("{party:?}").contains(&theirs), "{party:?}");
+        let (listener, address) = far_end.bind().expect("binding");
+        let sender = std::thread::spawn(move || {
+            let near = FtpTransport::new(address)
+                .logging_in(Login::new("party", ""))
+                .timing_out_after(secs(2))
+                .presenting(party)?;
+            transport::Transport::send(&near, "in.edi", b"UNB")
+        });
+        let mut session = far_end
+            .accept_one(&listener, net::login::only("party-x-user", theirs))
+            .expect("accepting");
+        let stored = session.next_store().expect("stored").expect("one");
+        assert_eq!(stored.bytes, b"UNB");
+        sender
+            .join()
+            .expect("thread")
+            .expect("logged in as the Party's user");
     }
 
     /// Whether the server kept what `near` stored, and the error `near`
