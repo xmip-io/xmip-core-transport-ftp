@@ -13,9 +13,9 @@
 //! name it was received under, else its `name` pattern or the identifier,
 //! stored beside it and renamed into place once whole ([`placing`]), so a
 //! Party's poller never takes it half stored.
-//! Either may instead accept clients directly
-//! through [`Session`], one client's worth of server over one directory,
-//! which admits a login only where the check it is handed admits it
+//! [`Session`] is one client's worth of server over one directory, the far
+//! end a test stands up (ADR-0051); no Location accepts clients through it.
+//! It admits a login only where the check it is handed admits it
 //! (`net::login::Check`) and refuses anonymous FTP.
 //!
 //! What is here is RFC 959 in passive mode and binary type — the shape a
