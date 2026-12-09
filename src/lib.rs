@@ -509,11 +509,12 @@ mod tests {
 
     #[test]
     fn ftp_declares_its_settings_and_reads_through_them() {
-        use xcore::settings::Given;
-        assert_eq!(FtpTransport::SETTINGS.problems(), Vec::<String>::new());
-        let given = [("timeout".to_string(), Given::Text("30s".to_string()))];
-        let built = FtpTransport::open("ftp://party@ftp.example:21/in", Applies::Receive, &given)
-            .expect("built");
+        use xcore::settings::given;
+        FtpTransport::SETTINGS.assert_sound();
+        let settings = [given("timeout", "30s")];
+        let built =
+            FtpTransport::open("ftp://party@ftp.example:21/in", Applies::Receive, &settings)
+                .expect("built");
         assert_eq!(built.server, "ftp.example:21");
         assert_eq!(
             built.login.as_ref().map(|login| login.user.as_str()),
@@ -528,7 +529,7 @@ mod tests {
         );
         assert_eq!(plain.directory, None);
         for gone in ["user", "tls", "delete_after_retrieve"] {
-            let setting = [(gone.to_string(), Given::Text("x".to_string()))];
+            let setting = [given(gone, "x")];
             let Err(refused) = FtpTransport::open("ftp.example:21", Applies::Receive, &setting)
             else {
                 panic!("{gone} is the address's, or the verdict's");
@@ -621,13 +622,10 @@ mod tests {
     #[test]
     fn each_message_is_stored_under_its_own_name_and_a_folder_named_is_kept() {
         use transport::file_name::received_as;
-        use xcore::settings::Given;
+        use xcore::settings::given;
         let far_end = FtpTransport::new("127.0.0.1:0").timing_out_after(secs(2));
         let (listener, address) = far_end.bind().expect("binding");
-        let given = [(
-            "name".to_string(),
-            Given::Text("order-{message}.edi".to_string()),
-        )];
+        let given = [given("name", "order-{message}.edi")];
         let location = format!("ftp://{address}");
         let near = FtpTransport::open(&location, Applies::Send, &given)
             .expect("built")

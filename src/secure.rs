@@ -127,15 +127,15 @@ pub(crate) mod tests {
     use provision::{Order, Purpose, Source};
     use provision_self_signed::{SETTINGS, SelfSigned, TECHNOLOGY};
     use transport::Configured;
-    use xcore::settings::Given;
+    use xcore::settings::given;
 
     /// A server's configuration for `localhost`, signed by the estate's own
     /// self-signed source, and a client's trusting it.
     pub(crate) fn certificate() -> (Arc<tls::ServerConfig>, Arc<tls::ClientConfig>) {
         let given = [
-            ("source".to_string(), Given::Text(TECHNOLOGY.to_string())),
-            ("names".to_string(), Given::Text("localhost".to_string())),
-            ("lifetime".to_string(), Given::Text("1h".to_string())),
+            given("source", TECHNOLOGY),
+            given("names", "localhost"),
+            given("lifetime", "1h"),
         ];
         let read = provision::read("node", &given, &[SETTINGS]).expect("read");
         let names = vec!["localhost".to_string()];
