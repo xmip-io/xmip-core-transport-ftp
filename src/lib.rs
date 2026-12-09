@@ -75,6 +75,8 @@ pub mod store;
 pub mod wire;
 
 #[cfg(feature = "default")]
+use std::borrow::Cow;
+#[cfg(feature = "default")]
 use std::net::TcpListener;
 #[cfg(feature = "default")]
 use std::time::Duration;
@@ -257,13 +259,14 @@ impl FtpTransport {
 
     /// Where a target names the server and file itself — `ftp://host/name`
     /// — or is a name alone on this transport's server; the empty target, a
-    /// Send Location's, names its server alone.
-    fn resolve<'a>(&'a self, target: &'a str) -> (String, &'a str) {
+    /// Send Location's, names its server alone. This transport's server is
+    /// borrowed; only one a target names is written out.
+    fn resolve<'a>(&'a self, target: &'a str) -> (Cow<'a, str>, &'a str) {
         Target::under(Self::SCHEMES, target).map_or_else(
-            || (self.server.clone(), target),
+            || (Cow::Borrowed(self.server.as_str()), target),
             |named| {
                 let server = net::authority::with_default_port(named.authority(), PORT);
-                (server, named.path())
+                (Cow::Owned(server), named.path())
             },
         )
     }
@@ -336,7 +339,7 @@ impl Transport for FtpTransport {
         let name = &self.naming.placed(&outgoing, path, "", &server)?;
         let claimant = self.claiming.claimant();
         self.controls.exchange(
-            server.as_str(),
+            &*server,
             || self.connect_to(&server).map(Control::new),
             |control| control.with(|client| client.place(claimant, name, &outgoing)),
         )

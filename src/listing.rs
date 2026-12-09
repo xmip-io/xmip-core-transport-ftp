@@ -48,24 +48,26 @@ impl Entry {
 #[must_use]
 pub fn fact_line(line: &str) -> Option<Entry> {
     let (facts, name) = line.split_once(' ')?;
-    let mut kind = None;
+    let mut kind = "file";
     let (mut size, mut modified) = (None, None);
+    // A fact's name and the type's value are compared in any case, as they
+    // stand rather than lowered into a copy.
     for fact in facts.split(';').filter(|fact| !fact.is_empty()) {
         let (key, value) = fact.split_once('=')?;
-        match key.to_ascii_lowercase().as_str() {
-            "type" => kind = Some(value.to_ascii_lowercase()),
-            "size" => size = Some(value.to_string()),
-            "modify" => modified = Some(value.to_string()),
-            _ => {}
+        if key.eq_ignore_ascii_case("type") {
+            kind = value;
+        } else if key.eq_ignore_ascii_case("size") {
+            size = Some(value.to_string());
+        } else if key.eq_ignore_ascii_case("modify") {
+            modified = Some(value.to_string());
         }
     }
-    let kind = kind.unwrap_or_else(|| "file".to_string());
-    if kind == "cdir" || kind == "pdir" || name.is_empty() {
+    if kind.eq_ignore_ascii_case("cdir") || kind.eq_ignore_ascii_case("pdir") || name.is_empty() {
         return None;
     }
     Some(Entry {
         name: name.to_string(),
-        file: kind == "file",
+        file: kind.eq_ignore_ascii_case("file"),
         stamp: Stamp::of(size, modified),
     })
 }
