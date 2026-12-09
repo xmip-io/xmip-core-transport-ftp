@@ -1,7 +1,7 @@
 //! This technology's declaration: the transport guide's "The declaration",
 //! `module/core/capability/transport/doc/adding-a-transport.md`.
 
-use xcore::settings::{Applies, Kind, Presence, Setting, Settings};
+use xcore::settings::{Applies, Settings};
 
 /// Every setting a Location takes beyond its address, the server, the user
 /// and the directory, `ftp://user@host:21/dir`, or `host:21` alone: where a
@@ -19,14 +19,7 @@ pub const SETTINGS: &Settings = &Settings {
             "How long a server that stops mid-transfer is waited on; unbounded \
              when left out.",
         ),
-        Setting {
-            name: "tls_name",
-            kind: Kind::Text,
-            presence: Presence::Optional,
-            meaning: "The name an ftps:// server's certificate is checked for; the \
-                      address's host when left out.",
-            applies: Applies::Both,
-        },
+        transport::TLS_NAME,
         transport::file_name::PATTERN,
     ],
 };

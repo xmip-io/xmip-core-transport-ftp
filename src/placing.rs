@@ -92,6 +92,12 @@ impl Placing for Beside<'_, '_, '_> {
     }
 
     fn discard(&mut self, written: &str) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a file the delete leaves stays under the mark no receive takes, and the \
+                      node's Receive Location over the directory removes it as the node starts \
+                      again"
+        )]
         let _ = self.client.delete(written);
     }
 }

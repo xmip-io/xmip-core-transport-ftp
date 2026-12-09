@@ -19,8 +19,11 @@ use crate::wire::{Data, Line};
 
 /// One logged-in control connection, kept between transfers while the
 /// server keeps it open.
+#[derive(Debug)]
 pub struct Client {
     line: Line,
+    /// The server a guarded transfer checks the certificate of.
+    #[cfg(feature = "tls")]
     server: String,
     timeout: Option<Duration>,
     /// Whether the server answers `MLSD`; asked once, by the first listing.
@@ -41,13 +44,14 @@ impl Client {
         let stream = socket::connect_tcp(server, timeout)?;
         let mut client = Self {
             line: Line::plain(stream)?,
+            #[cfg(feature = "tls")]
             server: server.to_string(),
             timeout,
             listing: None,
             #[cfg(feature = "tls")]
             secured: None,
         };
-        client.greeted()?;
+        client.completion("the greeting")?;
         client.logged_in(login)?;
         Ok(client)
     }
@@ -74,7 +78,7 @@ impl Client {
             listing: None,
             secured: Some(secured.clone()),
         };
-        plain.greeted()?;
+        plain.completion("the greeting")?;
         let auth = plain.command("AUTH TLS")?;
         if auth.code != 234 {
             return Err(refused("TLS", &auth));
@@ -85,21 +89,9 @@ impl Client {
         };
         client.logged_in(login)?;
         for command in ["PBSZ 0", "PROT P"] {
-            let reply = client.command(command)?;
-            if !reply.is_completion() {
-                return Err(refused("data protection", &reply));
-            }
+            client.completed(command, "data protection")?;
         }
         Ok(client)
-    }
-
-    fn greeted(&mut self) -> Result<()> {
-        let greeting = reply::read(&mut self.line.reader)?;
-        if greeting.is_completion() {
-            Ok(())
-        } else {
-            Err(refused("the greeting", &greeting))
-        }
     }
 
     fn logged_in(&mut self, login: Option<&Login>) -> Result<()> {
@@ -113,10 +105,7 @@ impl Client {
     fn presented(&mut self, login: &Login) -> Result<()> {
         let user = self.command(&format!("USER {}", login.user))?;
         if user.is_intermediate() {
-            let pass = self.command(&format!("PASS {}", login.password))?;
-            if !pass.is_completion() {
-                return Err(refused("the login", &pass));
-            }
+            self.completed(&format!("PASS {}", login.password), "the login")?;
         } else if !user.is_completion() {
             return Err(refused("the user", &user));
         }
@@ -150,11 +139,7 @@ impl Client {
     /// Send `command` and hold its reply to a completion.
     fn completed(&mut self, command: &str, what: &str) -> Result<()> {
         let reply = self.command(command)?;
-        if reply.is_completion() {
-            Ok(())
-        } else {
-            Err(refused(what, &reply))
-        }
+        reply.is_completion().ok_or_else(|| refused(what, &reply))
     }
 
     /// Store `outgoing`'s body as `name` in the current directory, written
@@ -275,15 +260,6 @@ impl Client {
         self.completed(&format!("DELE {name}"), "the delete")
     }
 
-    /// The reply to `command`: what the claim's directory operations need
-    /// to tell a refusal from a failure.
-    ///
-    /// # Errors
-    /// Where the control connection broke.
-    pub fn asked(&mut self, command: &str) -> Result<Reply> {
-        self.command(command)
-    }
-
     /// Rename `from` to `to`: `RNFR`, then `RNTO`. The reply that ended it:
     /// `RNFR`'s where it was refused, `RNTO`'s otherwise.
     ///
@@ -328,23 +304,28 @@ impl Client {
 
     /// `socket` as this client's transfers speak: guarded where it speaks
     /// FTPS.
-    #[allow(clippy::unnecessary_wraps)]
+    #[cfg_attr(
+        not(feature = "tls"),
+        expect(
+            clippy::unnecessary_wraps,
+            clippy::unused_self,
+            reason = "the build with tls guards the socket where this client speaks FTPS, and \
+                      both builds share one signature"
+        )
+    )]
     fn guarded(&self, socket: std::net::TcpStream) -> Result<Data> {
         #[cfg(feature = "tls")]
         if let Some(settings) = &self.secured {
             return Ok(Data::over(secure::data(settings, &self.server, socket)?));
         }
-        let _ = &self.server;
         Ok(Data::plain(socket))
     }
 
+    /// The reply the server sends unasked — its greeting, a transfer's
+    /// completion — held to a completion.
     fn completion(&mut self, what: &str) -> Result<()> {
         let reply = reply::read(&mut self.line.reader)?;
-        if reply.is_completion() {
-            Ok(())
-        } else {
-            Err(refused(what, &reply))
-        }
+        reply.is_completion().ok_or_else(|| refused(what, &reply))
     }
 }
 

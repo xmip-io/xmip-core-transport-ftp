@@ -12,11 +12,11 @@
 //! A transfer ends with TLS's own close before the socket's, so a
 //! connection cut short is never read as a whole file.
 
-use std::io::{self, Write};
+use std::io::{self, BufReader, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 
-use tls::duplex::split;
+use tls::duplex::{Reading, Split, Writing, split};
 use transport::error::Result;
 
 use crate::wire::{DataStream, Line};
@@ -37,12 +37,21 @@ fn guard(settings: &tls::ClientSettings, server: &str, socket: TcpStream) -> Res
 pub fn control(settings: &tls::ClientSettings, server: &str, line: Line) -> Result<Line> {
     let socket = line.socket;
     let guarded = guard(settings, server, clone(&socket)?)?;
-    let halves = split(guarded)?;
-    Ok(Line {
-        reader: std::io::BufReader::new(Box::new(halves.reading)),
+    Ok(over(split(guarded)?, socket))
+}
+
+/// The control connection on `socket`, read and written through TLS's
+/// `halves` of it.
+fn over<C>(halves: Split<C>, socket: TcpStream) -> Line
+where
+    Reading<C>: io::Read + Send + 'static,
+    Writing<C>: Write + Send + 'static,
+{
+    Line {
+        reader: BufReader::new(Box::new(halves.reading)),
         writer: Box::new(halves.writing),
         socket,
-    })
+    }
 }
 
 /// A data connection to `server`, guarded as the login's `settings` say.
@@ -65,12 +74,7 @@ pub fn data(
 pub fn answered(config: &Arc<tls::ServerConfig>, line: Line) -> Result<Line> {
     let socket = line.socket;
     let guarded = tls::server(clone(&socket)?, Arc::clone(config))?;
-    let halves = split(guarded)?;
-    Ok(Line {
-        reader: std::io::BufReader::new(Box::new(halves.reading)),
-        writer: Box::new(halves.writing),
-        socket,
-    })
+    Ok(over(split(guarded)?, socket))
 }
 
 /// The server's side of a guarded data connection.
@@ -105,6 +109,10 @@ impl DataStream for tls::GuardedServer {
 /// rather than closed (Windows does so), and the reset can take the last of
 /// the file with it before the peer reads it.
 fn drained(stream: &mut impl io::Read, socket: &TcpStream) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "a peer that shut its end already is read to its close all the same"
+    )]
     let _ = socket.shutdown(std::net::Shutdown::Write);
     let mut sink = [0; 512];
     while let Ok(read) = stream.read(&mut sink) {

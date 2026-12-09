@@ -42,8 +42,7 @@ cfg_select! {
     _ => {
         /// What a server presents for `AUTH TLS`; nothing without the `tls`
         /// feature.
-        #[derive(Clone, Debug)]
-        pub enum Guard {}
+        pub type Guard = !;
     }
 }
 

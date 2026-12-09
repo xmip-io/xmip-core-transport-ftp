@@ -21,6 +21,7 @@
 //! behind them talks to a server through [`crate::Client`].
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
@@ -52,6 +53,7 @@ pub enum Event {
     Deleted(String),
 }
 
+/// One client's control connection, served over a [`Store`].
 pub struct Session {
     line: Line,
     peer: SocketAddr,
@@ -69,7 +71,25 @@ pub struct Session {
     #[cfg(feature = "tls")]
     tls: Option<std::sync::Arc<tls::ServerConfig>>,
     /// Whether `PROT P` guards the data connections.
+    #[cfg(feature = "tls")]
     protected: bool,
+}
+
+/// Everything but the check a login is asked of, which says nothing of
+/// itself, and the TLS configuration.
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("line", &self.line)
+            .field("peer", &self.peer)
+            .field("timeout", &self.timeout)
+            .field("store", &self.store)
+            .field("user", &self.user)
+            .field("logged_in", &self.logged_in)
+            .field("passive", &self.passive)
+            .field("renaming", &self.renaming)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Session {
@@ -107,6 +127,7 @@ impl Session {
             renaming: None,
             #[cfg(feature = "tls")]
             tls: None,
+            #[cfg(feature = "tls")]
             protected: false,
         };
         session.reply(220, "xmip ready")?;
@@ -305,7 +326,6 @@ impl Session {
         if let (true, Some(config)) = (self.protected, &self.tls) {
             return Ok(Data::over(crate::secure::served(config, stream)?));
         }
-        let _ = self.protected;
         Ok(Data::plain(stream))
     }
 

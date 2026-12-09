@@ -108,7 +108,7 @@ use xcore::settings::Settings;
 pub const PORT: u16 = 21;
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct FtpTransport {
     server: String,
     /// Who it logs in as; nothing where it was given no one, which a server
@@ -203,7 +203,7 @@ impl FtpTransport {
         let login = match (&self.login, presenting.and_then(Presenting::password)) {
             (None, None) => None,
             (login, _) => Some(transport::presenting::logged_in(
-                &login.clone().unwrap_or_default(),
+                login.as_ref().unwrap_or(&Login::default()),
                 presenting,
                 &self.channel(),
                 "ftp",
@@ -386,8 +386,8 @@ impl Configured for FtpTransport {
             PORT,
         );
         let secure = named.is_some_and(|named| named.is(&["ftps"]));
-        let mut transport =
-            Self::new(server).guarded_as(secure, settings.optional_text("tls_name"))?;
+        let mut transport = Self::new(server)
+            .guarded_as(secure, settings.optional_text(transport::TLS_NAME.name))?;
         if let Some(user) = named.and_then(|named| named.user()) {
             transport = transport.logging_in(Login::new(user, ""));
         }
@@ -432,13 +432,20 @@ impl FtpTransport {
         feature = "tls" => {
             /// FTPS where the address is `ftps://`, checked for `name` where
             /// one is given.
-            #[allow(clippy::unnecessary_wraps)]
+            #[expect(
+                clippy::unnecessary_wraps,
+                reason = "the build without tls refuses ftps:// here, and both builds share \
+                          one signature"
+            )]
             fn guarded_as(self, tls: bool, name: Option<&str>) -> Result<Self> {
                 if !tls {
                     return Ok(self);
                 }
                 let native = tls::ClientSettings::native();
-                let secured = name.map_or_else(|| native.clone(), |name| native.clone().named(name));
+                let secured = match name {
+                    Some(name) => native.named(name),
+                    None => native,
+                };
                 Ok(self.secured(secured))
             }
 
@@ -467,7 +474,11 @@ impl FtpTransport {
         }
         _ => {
             /// The channel a login goes over: clear, in a build without TLS.
-            #[allow(clippy::unused_self)]
+            #[expect(
+                clippy::unused_self,
+                reason = "the build with tls reads whether this transport speaks FTPS, and \
+                          both builds share one signature"
+            )]
             fn channel(&self) -> transport::Channel {
                 transport::Channel::clear()
             }
@@ -873,7 +884,7 @@ mod tests {
             .logging_in(Login::new("party", ""))
             .presenting(kept.presenting("partner-x.ftp"))
             .expect("kept");
-        let refused = near.connect().err().expect("not set");
+        let refused = near.connect().expect_err("not set");
         assert!(
             refused.message.contains("'partner-x.ftp' is not set"),
             "{refused}"
@@ -885,7 +896,7 @@ mod tests {
             xcore::SecretKind::Key,
             "-----BEGIN OPENSSH PRIVATE KEY-----",
         );
-        let wrong = near.connect().err().expect("a key");
+        let wrong = near.connect().expect_err("a key");
         assert!(
             wrong
                 .message

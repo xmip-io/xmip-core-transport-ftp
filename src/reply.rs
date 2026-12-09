@@ -53,10 +53,14 @@ impl Reply {
             .filter_map(|part| part.parse().ok())
             .take(6)
             .collect();
-        match digits.as_slice() {
-            [h1, h2, h3, h4, p1, p2] => Ok(format!("{h1}.{h2}.{h3}.{h4}:{}", p1 * 256 + p2)),
-            _ => Err(protocol_error("a 227 without a passive address in it")),
-        }
+        let [h1, h2, h3, h4, p1, p2] = digits.as_slice() else {
+            return Err(protocol_error("a 227 without a passive address in it"));
+        };
+        let port = p1
+            .checked_mul(256)
+            .and_then(|high| high.checked_add(*p2))
+            .ok_or_else(|| protocol_error("a 227 whose port does not fit in 16 bits"))?;
+        Ok(format!("{h1}.{h2}.{h3}.{h4}:{port}"))
     }
 }
 
@@ -130,6 +134,14 @@ mod tests {
             text: "Entering Passive Mode".into(),
         };
         assert!(none.passive_address().is_err());
+        let overflowing = Reply {
+            code: 227,
+            text: "Entering Passive Mode (127,0,0,1,300,0)".into(),
+        };
+        assert!(
+            overflowing.passive_address().is_err(),
+            "refused, not wrapped"
+        );
         assert!(
             Reply {
                 code: 421,

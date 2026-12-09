@@ -12,10 +12,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use xcore::lock::Locked;
 
 /// The files and directories; cloned, the same ones.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Store(Arc<Mutex<Held>>);
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Held {
     /// Each file: its bytes, and the write that last stamped it.
     files: BTreeMap<String, (Vec<u8>, u64)>,
