@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 // FTP replies and listings from the far end are wire input: arithmetic and
 // indexing on them are checked.
-#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that arrive as files over FTP. One file is one Stream, its name
 //! kept beside it.
