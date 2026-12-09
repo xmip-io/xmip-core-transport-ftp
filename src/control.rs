@@ -34,6 +34,7 @@ use transport::{Acknowledgement, Arrived};
 
 use crate::client::{Client, refused};
 use crate::listing::Stamp;
+use crate::reply::Reply;
 use crate::wire::Data;
 
 /// The client, and whether a transfer is running on it.
@@ -164,35 +165,42 @@ impl ClaimSite for Control {
     /// directory inside it.
     fn take_turn(&self, turn: &str, claimant: &str) -> Result<bool> {
         self.with(|client| {
-            let made = client.command(&format!("MKD {turn}"))?;
+            let made = client.command(format_args!("MKD {turn}"))?;
             if made.is_transient() {
                 return Err(refused("the turn", &made));
             }
             if !made.is_completion() {
                 return Ok(false);
             }
-            let held = client.command(&format!("MKD {turn}/{claimant}"))?;
+            let held = client.command(format_args!("MKD {turn}/{claimant}"))?;
             if held.is_completion() {
                 return Ok(true);
             }
-            let _ = client.command(&format!("RMD {turn}"))?;
+            // The turn goes again. Where its removal is refused too, the
+            // holder's refusal is the one said, and the turn is left naming
+            // nobody, which no recovery drops (reported with the file
+            // transport's partial turn, 2026-12-09).
+            let _removed: Reply = client.command(format_args!("RMD {turn}"))?;
             Err(refused("the turn's holder", &held))
         })
     }
 
+    /// Nobody where the server refuses to list the turn, which is gone; an
+    /// error where it could not be asked or asks again later.
     fn holder(&self, turn: &str) -> Result<Option<String>> {
-        self.with(|client| {
-            Ok(client
-                .names_in(Some(turn))
-                .ok()
-                .and_then(|mut names| names.pop()))
+        self.with(|client| match client.names_in(Some(turn)) {
+            Ok(mut names) => Ok(names.pop()),
+            Err(refused) if !refused.retryable => Ok(None),
+            Err(unasked) => Err(unasked),
         })
     }
 
     fn drop_turn(&self, turn: &str, claimant: &str) -> Result<()> {
         self.with(|client| {
-            let _ = client.command(&format!("RMD {turn}/{claimant}"))?;
-            let removed = client.command(&format!("RMD {turn}"))?;
+            // The holder's directory may be gone already; whether the turn
+            // went is what the turn's own removal answers.
+            let _holder: Reply = client.command(format_args!("RMD {turn}/{claimant}"))?;
+            let removed = client.command(format_args!("RMD {turn}"))?;
             if removed.is_transient() {
                 return Err(refused("removing the turn", &removed));
             }
@@ -212,7 +220,7 @@ impl ClaimSite for Control {
 
     fn restore(&self, claimed: &str, dropped: &str) -> Result<Restore> {
         self.with(|client| {
-            if client.command(&format!("SIZE {dropped}"))?.code == 213 {
+            if client.command(format_args!("SIZE {dropped}"))?.code == 213 {
                 return Ok(Restore::Kept(format!(
                     "returning {dropped}: a file of that name was dropped since"
                 )));
@@ -221,7 +229,7 @@ impl ClaimSite for Control {
             if renamed.is_completion() {
                 return Ok(Restore::Back);
             }
-            if client.command(&format!("SIZE {claimed}"))?.code == 213 {
+            if client.command(format_args!("SIZE {claimed}"))?.code == 213 {
                 return Ok(Restore::Kept(format!(
                     "returning {dropped}: the server answered {} {}",
                     renamed.code, renamed.text
@@ -233,7 +241,7 @@ impl ClaimSite for Control {
 
     fn delete(&self, name: &str) -> Result<()> {
         self.with(|client| {
-            let deleted = client.command(&format!("DELE {name}"))?;
+            let deleted = client.command(format_args!("DELE {name}"))?;
             // 550: gone already, consumed, which is what was asked.
             (deleted.is_completion() || deleted.code == 550)
                 .ok_or_else(|| refused("the delete", &deleted))

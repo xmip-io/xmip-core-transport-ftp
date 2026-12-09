@@ -17,8 +17,9 @@ use crate::store::Store;
 
 /// Serve every client `listener` accepts over `store`, each read given up
 /// after `timeout`, each login admitted where `check` admits it; FTPS
-/// where `guard` is given. Dropped, it stops accepting, and the sessions
-/// end as their clients leave.
+/// where `guard` is given. Dropped, it stops accepting; stopped
+/// (`Concurrent::stop`), it has once the call returns. The sessions end as
+/// their clients leave.
 ///
 /// # Errors
 /// Where the listener's address could not be read.
@@ -37,7 +38,7 @@ cfg_select! {
     feature = "tls" => {
         /// What a server presents for `AUTH TLS`; nothing without the `tls`
         /// feature.
-        pub type Guard = std::sync::Arc<tls::ServerConfig>;
+        pub type Guard = Arc<tls::ServerConfig>;
     }
     _ => {
         /// What a server presents for `AUTH TLS`; nothing without the `tls`
@@ -46,7 +47,16 @@ cfg_select! {
     }
 }
 
-/// One client's session, to its end.
+/// One client's session, to its end. A client whose connection breaks, at
+/// whichever step, ends its own session: the far end serves the others, and
+/// has nobody to tell.
+#[cfg_attr(
+    not(feature = "tls"),
+    expect(
+        unused_variables,
+        reason = "the build with tls guards the session with what it is handed"
+    )
+)]
 fn serve(
     stream: TcpStream,
     store: Store,
@@ -60,15 +70,9 @@ fn serve(
         return;
     };
     let mut session = session.sharing(store);
-    cfg_select! {
-        feature = "tls" => {
-            if let Some(config) = guard {
-                session = session.guarding(std::sync::Arc::clone(config));
-            }
-        }
-        _ => {
-            let _ = guard;
-        }
+    #[cfg(feature = "tls")]
+    if let Some(config) = guard {
+        session = session.guarding(Arc::clone(config));
     }
     while let Ok(Some(_)) = session.next_event() {}
 }
@@ -109,6 +113,11 @@ mod tests {
     /// took.
     fn race(receivers: &[FtpTransport; 2], store: &Store) -> Vec<Vec<Vec<u8>>> {
         std::thread::scope(|scope| {
+            #[expect(
+                clippy::needless_collect,
+                reason = "both receivers start before the first is joined, or they would take \
+                          the directory one after the other"
+            )]
             let racing: Vec<_> = receivers
                 .iter()
                 .map(|receiver| {
@@ -157,9 +166,14 @@ mod tests {
         }
         let took = race(&receivers(serving.address(), |plain| plain), &store);
         exactly_once(&took);
+        serving.stop().expect("stopped");
     }
 
     #[test]
+    #[expect(
+        clippy::mem_forget,
+        reason = "a node that dies runs no destructor: its claim is left unacknowledged"
+    )]
     fn a_starting_node_returns_the_claims_its_name_left_on_the_server() {
         let (serving, store) = server(None);
         store.write("mine.edi", b"ISA".to_vec());
@@ -173,7 +187,7 @@ mod tests {
             store
                 .list(None)
                 .iter()
-                .all(|(name, ..)| name.contains(".xmip-claim."))
+                .all(|listed| listed.name.contains(".xmip-claim."))
         );
 
         let [again, _] = receivers(serving.address(), |plain| plain);
@@ -192,6 +206,7 @@ mod tests {
             "accepted, deleted: {:?}",
             store.list(None)
         );
+        serving.stop().expect("stopped");
     }
 
     #[test]
@@ -199,15 +214,19 @@ mod tests {
         let (serving, store) = server(None);
         store.write("order.edi", b"ISA".to_vec());
         let [near, _] = receivers(serving.address(), |plain| plain);
-        let _ = near.receive().expect("found");
+        assert!(
+            near.receive().expect("found").is_empty(),
+            "found, not yet taken"
+        );
         let arrived = near.receive().expect("claimed").remove(0);
         arrived.failed().expect("failed");
         let names: Vec<String> = store
             .list(None)
             .into_iter()
-            .map(|(name, ..)| name)
+            .map(|listed| listed.name)
             .collect();
         assert_eq!(names, ["order.edi"]);
+        serving.stop().expect("stopped");
     }
 
     #[cfg(feature = "tls")]
@@ -224,5 +243,6 @@ mod tests {
         // A send over FTPS lands whole.
         receivers[0].send("sent.edi", b"UNB").expect("sent");
         assert_eq!(store.read("sent.edi").as_deref(), Some(&b"UNB"[..]));
+        serving.stop().expect("stopped");
     }
 }

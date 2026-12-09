@@ -85,29 +85,34 @@ pub fn served(config: &Arc<tls::ServerConfig>, socket: TcpStream) -> Result<Box<
     Ok(Box::new(tls::server(socket, Arc::clone(config))?))
 }
 
-impl DataStream for tls::Guarded {
-    fn finish(&mut self) -> io::Result<()> {
-        self.conn.send_close_notify();
-        self.flush()?;
-        drained(self, &self.sock.try_clone()?);
-        Ok(())
-    }
+/// Either end of a guarded transfer, ended alike: its handshake finished
+/// first, since one that wrote nothing has not shaken hands yet, and a
+/// close sent before the handshake is one TLS 1.3 does not trust, so the
+/// peer reads the end as a cut; then TLS's close, then the socket's.
+macro_rules! finished_by_tls {
+    ($($guarded:ty),+) => {$(
+        impl DataStream for $guarded {
+            fn finish(&mut self) -> io::Result<()> {
+                while self.conn.is_handshaking() {
+                    self.conn.complete_io(&mut self.sock)?;
+                }
+                self.conn.send_close_notify();
+                self.flush()?;
+                drained(self, &self.sock.try_clone()?);
+                Ok(())
+            }
+        }
+    )+};
 }
 
-impl DataStream for tls::GuardedServer {
-    fn finish(&mut self) -> io::Result<()> {
-        self.conn.send_close_notify();
-        self.flush()?;
-        drained(self, &self.sock.try_clone()?);
-        Ok(())
-    }
-}
+finished_by_tls!(tls::Guarded, tls::GuardedServer);
 
 /// The writing half shut once TLS said the transfer is over, and whatever
 /// the peer still sends read until it closes — a session ticket sent after
 /// the handshake among it. Closed with that unread, a socket is reset
 /// rather than closed (Windows does so), and the reset can take the last of
-/// the file with it before the peer reads it.
+/// the file with it before the peer reads it. A read that fails ends the
+/// draining as the peer's close does: the transfer was said over already.
 fn drained(stream: &mut impl io::Read, socket: &TcpStream) {
     #[expect(
         clippy::let_underscore_must_use,
@@ -194,6 +199,7 @@ pub(crate) mod tests {
             .expect("read");
         assert_eq!(taken.bytes, b"UNB+UNOC");
         assert!(store.files().is_empty(), "accepted, deleted");
+        serving.stop().expect("stopped");
     }
 
     /// A server demanding a client certificate its anchor takes admits a
@@ -249,5 +255,6 @@ pub(crate) mod tests {
         near.send("order.edi", b"UNB+UNOC")
             .expect("stored, the Party's certificate presented");
         assert_eq!(store.read("order.edi").as_deref(), Some(&b"UNB+UNOC"[..]));
+        serving.stop().expect("stopped");
     }
 }

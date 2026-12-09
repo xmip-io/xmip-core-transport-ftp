@@ -1,4 +1,7 @@
 #![forbid(unsafe_code)]
+// FTP replies and listings from the far end are wire input: arithmetic and
+// indexing on them are checked.
+#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
 //! Streams that arrive as files over FTP. One file is one Stream, its name
 //! kept beside it.
@@ -107,6 +110,14 @@ use xcore::settings::Settings;
 #[cfg(feature = "default")]
 pub const PORT: u16 = 21;
 
+/// Nobody: the login a password identity fills where the address names no
+/// user, the identity's value naming one.
+#[cfg(feature = "default")]
+static NOBODY: Login = Login {
+    user: String::new(),
+    password: String::new(),
+};
+
 #[cfg(feature = "default")]
 #[derive(Clone, Debug)]
 pub struct FtpTransport {
@@ -203,7 +214,7 @@ impl FtpTransport {
         let login = match (&self.login, presenting.and_then(Presenting::password)) {
             (None, None) => None,
             (login, _) => Some(transport::presenting::logged_in(
-                login.as_ref().unwrap_or(&Login::default()),
+                login.as_ref().unwrap_or(&NOBODY),
                 presenting,
                 &self.channel(),
                 "ftp",
@@ -245,10 +256,13 @@ impl FtpTransport {
     /// — or is a name alone on this transport's server; the empty target, a
     /// Send Location's, names its server alone.
     fn resolve<'a>(&'a self, target: &'a str) -> (String, &'a str) {
-        Target::under(Self::SCHEMES, target).map_or((self.server.clone(), target), |named| {
-            let server = net::authority::with_default_port(named.authority(), PORT);
-            (server, named.path())
-        })
+        Target::under(Self::SCHEMES, target).map_or_else(
+            || (self.server.clone(), target),
+            |named| {
+                let server = net::authority::with_default_port(named.authority(), PORT);
+                (server, named.path())
+            },
+        )
     }
 }
 
@@ -385,9 +399,10 @@ impl Configured for FtpTransport {
             named.map_or(address, |named| named.authority()),
             PORT,
         );
-        let secure = named.is_some_and(|named| named.is(&["ftps"]));
-        let mut transport = Self::new(server)
-            .guarded_as(secure, settings.optional_text(transport::TLS_NAME.name))?;
+        let mut transport = Self::new(server);
+        if named.is_some_and(|named| named.is(&["ftps"])) {
+            transport = transport.ftps(settings.optional_text(transport::TLS_NAME.name))?;
+        }
         if let Some(user) = named.and_then(|named| named.user()) {
             transport = transport.logging_in(Login::new(user, ""));
         }
@@ -430,17 +445,14 @@ impl Configured for FtpTransport {
 impl FtpTransport {
     cfg_select! {
         feature = "tls" => {
-            /// FTPS where the address is `ftps://`, checked for `name` where
-            /// one is given.
+            /// FTPS, for an `ftps://` address: the server's certificate
+            /// checked for `name` where one is given.
             #[expect(
                 clippy::unnecessary_wraps,
                 reason = "the build without tls refuses ftps:// here, and both builds share \
                           one signature"
             )]
-            fn guarded_as(self, tls: bool, name: Option<&str>) -> Result<Self> {
-                if !tls {
-                    return Ok(self);
-                }
+            fn ftps(self, name: Option<&str>) -> Result<Self> {
                 let native = tls::ClientSettings::native();
                 let secured = match name {
                     Some(name) => native.named(name),
@@ -483,14 +495,12 @@ impl FtpTransport {
                 transport::Channel::clear()
             }
 
-            /// Plain FTP; `ftps://` refused, since this build carries no TLS.
-            fn guarded_as(self, tls: bool, _name: Option<&str>) -> Result<Self> {
-                if tls {
-                    return Err(transport::TransportError::permanent(
-                        "FTPS needs the ftp transport built with its tls feature",
-                    ));
-                }
-                Ok(self)
+            /// An `ftps://` address, refused: this build carries no TLS.
+            fn ftps(self, _name: Option<&str>) -> Result<Self> {
+                Err(transport::TransportError::permanent(format!(
+                    "FTPS to {} needs the ftp transport built with its tls feature",
+                    self.server
+                )))
             }
         }
     }
@@ -533,10 +543,7 @@ mod tests {
         assert_eq!(built.directory.as_deref(), Some("in"));
         assert_eq!(built.timeout, Some(secs(30)));
         let plain = FtpTransport::open("ftp.example:21", Applies::Send, &[]).expect("plain");
-        assert!(
-            plain.login.is_none(),
-            "no one, where the address names no one"
-        );
+        assert_matches!(plain.login, None, "no one, where the address names no one");
         assert_eq!(plain.directory, None);
         for gone in ["user", "tls", "delete_after_retrieve"] {
             let setting = [(gone.to_string(), Given::Text("x".to_string()))];
@@ -552,10 +559,10 @@ mod tests {
     #[test]
     fn an_ftps_address_is_ftps_and_an_ftp_one_is_not() {
         let secure = FtpTransport::open("ftps://ftp.example", Applies::Send, &[]).expect("ftps");
-        assert!(secure.secured.is_some());
+        assert_matches!(secure.secured, Some(_));
         assert_eq!(secure.server, "ftp.example:21");
         let plain = FtpTransport::open("FTP://ftp.example", Applies::Send, &[]).expect("ftp");
-        assert!(plain.secured.is_none());
+        assert_matches!(plain.secured, None);
     }
 
     #[test]
@@ -574,9 +581,9 @@ mod tests {
     #[test]
     fn the_loopback_returns_the_edge_payloads_whole() {
         let transport = FtpTransport::loopback();
-        assert!(transport.ceiling().is_none());
+        assert_matches!(transport.ceiling(), None);
         for (name, bytes) in edge_payloads() {
-            assert!(transport.refuses(&bytes).is_none(), "{name}");
+            assert_matches!(transport.refuses(&bytes), None, "{name}");
             let arrived = transport
                 .round(&bytes)
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -590,7 +597,7 @@ mod tests {
         let (listener, address) = far_end.bind().expect("binding");
         let sender = std::thread::spawn(move || {
             let near = FtpTransport::new(address.clone())
-                .logging_in(crate::fixture::login())
+                .logging_in(fixture::login())
                 .timing_out_after(secs(2));
             near.send("1.edi", b"UNA:+.? '")?;
             near.send(&format!("ftp://{address}/2.edi"), b"")?;
@@ -604,7 +611,7 @@ mod tests {
         // One server, so one control connection for both stores and the
         // receive that takes them back.
         let mut session = far_end
-            .accept_one(&listener, crate::fixture::check())
+            .accept_one(&listener, fixture::check())
             .expect("accepting");
         let first = session.next_store().expect("first").expect("one");
         assert_eq!(first.bytes, b"UNA:+.? '");
@@ -617,10 +624,12 @@ mod tests {
         }
         assert_eq!(events.len(), 4, "two retrieves and two deletes: {events:?}");
         let arrived = sender.join().expect("thread").expect("round trip");
-        assert_eq!(arrived.len(), 2);
-        assert_eq!(arrived[0].bytes, b"UNA:+.? '");
-        assert_eq!(arrived[1].bytes, b"");
-        assert!(arrived[1].origin_uri.ends_with("/2.edi"));
+        let [whole, empty] = arrived.as_slice() else {
+            panic!("two arrived: {arrived:?}");
+        };
+        assert_eq!(whole.bytes, b"UNA:+.? '");
+        assert_eq!(empty.bytes, b"");
+        assert!(empty.origin_uri.ends_with("/2.edi"));
         assert!(session.files().is_empty(), "deleted after retrieve");
     }
 
@@ -642,7 +651,7 @@ mod tests {
         let location = format!("ftp://{address}");
         let near = FtpTransport::open(&location, Applies::Send, &given)
             .expect("built")
-            .logging_in(crate::fixture::login())
+            .logging_in(fixture::login())
             .timing_out_after(secs(2));
         let refused = near
             .send(FtpTransport::own_target(&location), b"held")
@@ -663,7 +672,7 @@ mod tests {
             near.send(&format!("{location}/out/4.edi"), b"4.edi")
         });
         let mut session = far_end
-            .accept_one(&listener, crate::fixture::check())
+            .accept_one(&listener, fixture::check())
             .expect("accepting");
         let stored: Vec<transport::Taken> = (0..5)
             .map(|_| session.next_store().expect("stored").expect("one"))
@@ -691,7 +700,7 @@ mod tests {
         let (listener, address) = far_end.bind().expect("binding");
         let receiver = std::thread::spawn(move || {
             let near = FtpTransport::new(address)
-                .logging_in(crate::fixture::login())
+                .logging_in(fixture::login())
                 .timing_out_after(secs(2));
             let first = transport::arrived::one_arrival(settled(&near)?, "listed")?;
             assert!(first.defers());
@@ -705,7 +714,7 @@ mod tests {
         });
         let files = std::collections::BTreeMap::from([("1.edi".to_string(), b"UNB".to_vec())]);
         let mut session = far_end
-            .accept_one(&listener, crate::fixture::check())
+            .accept_one(&listener, fixture::check())
             .expect("accepting")
             .with_files(files);
         let mut events = Vec::new();
@@ -733,7 +742,7 @@ mod tests {
         let (listener, address) = far_end.bind().expect("binding");
         let receiver = std::thread::spawn(move || {
             let near = FtpTransport::new(address)
-                .logging_in(crate::fixture::login())
+                .logging_in(fixture::login())
                 .timing_out_after(secs(2));
             let first = transport::arrived::one_arrival(settled(&near)?, "listed")?;
             first.refused(transport::Refusal::Unacceptable)?;
@@ -745,7 +754,7 @@ mod tests {
         });
         let files = std::collections::BTreeMap::from([("1.edi".to_string(), b"UNB".to_vec())]);
         let mut session = far_end
-            .accept_one(&listener, crate::fixture::check())
+            .accept_one(&listener, fixture::check())
             .expect("accepting")
             .with_files(files);
         let mut events = Vec::new();
@@ -777,7 +786,7 @@ mod tests {
         let far_end = FtpTransport::new("127.0.0.1:0").timing_out_after(secs(5));
         let (listener, address) = far_end.bind().expect("binding");
         let near = FtpTransport::new(address)
-            .logging_in(crate::fixture::login())
+            .logging_in(fixture::login())
             .timing_out_after(secs(5));
         let sending = near.clone();
         let sender = std::thread::spawn(move || {
@@ -788,7 +797,7 @@ mod tests {
         });
         // One USER and PASS for every store: one control connection.
         let mut session = far_end
-            .accept_one(&listener, crate::fixture::check())
+            .accept_one(&listener, fixture::check())
             .expect("accepting");
         for n in 0..SENDS {
             let stored = session.next_store().expect("store").expect("one");
@@ -796,7 +805,7 @@ mod tests {
         }
         drop(session);
         let mut again = far_end
-            .accept_one(&listener, crate::fixture::check())
+            .accept_one(&listener, fixture::check())
             .expect("a new connection");
         let last = again.next_store().expect("store").expect("one");
         assert_eq!(last.bytes, b"after the close");
@@ -812,7 +821,7 @@ mod tests {
         let far_end = FtpTransport::new("127.0.0.1:0").timing_out_after(secs(5));
         let (listener, address) = far_end.bind().expect("binding");
         let near = FtpTransport::new(address)
-            .logging_in(crate::fixture::login())
+            .logging_in(fixture::login())
             .timing_out_after(secs(5));
         let (go, going) = std::sync::mpsc::channel();
         let receiver = std::thread::spawn(move || {
@@ -825,16 +834,16 @@ mod tests {
             Ok::<_, transport::TransportError>((near.receive()?, near.controls.opened()))
         });
         let mut session = far_end
-            .accept_one(&listener, crate::fixture::check())
+            .accept_one(&listener, fixture::check())
             .expect("accepting");
         let marker = session.next_store().expect("served").expect("the store");
         assert_eq!(marker.bytes, b"listed");
         drop(session);
         go.send(()).expect("went");
         let mut again = far_end
-            .accept_one(&listener, crate::fixture::check())
+            .accept_one(&listener, fixture::check())
             .expect("a new connection");
-        assert!(again.next_event().expect("served").is_none());
+        assert_matches!(again.next_event(), Ok(None));
         let (arrived, opened) = receiver.join().expect("thread").expect("listed");
         assert!(arrived.is_empty());
         assert_eq!(opened, 2);
@@ -914,7 +923,7 @@ mod tests {
                 .logging_in(Login::new("party", ""))
                 .timing_out_after(secs(2))
                 .presenting(presenting)?;
-            transport::Transport::send(&near, "in.edi", b"UNA")
+            near.send("in.edi", b"UNA")
         });
         let mut session = far_end
             .accept_one(&listener, net::login::only("party", drawn))
@@ -942,7 +951,7 @@ mod tests {
                 .logging_in(Login::new("party", ""))
                 .timing_out_after(secs(2))
                 .presenting(party)?;
-            transport::Transport::send(&near, "in.edi", b"UNB")
+            near.send("in.edi", b"UNB")
         });
         let mut session = far_end
             .accept_one(&listener, net::login::only("party-x-user", theirs))
@@ -966,7 +975,7 @@ mod tests {
         };
         let sender = std::thread::spawn(move || near.send("in.edi", b"UNA").err());
         let mut session = far_end
-            .accept_one(&listener, crate::fixture::check())
+            .accept_one(&listener, fixture::check())
             .expect("accepting");
         let stored = session.next_store().is_ok_and(|stored| stored.is_some());
         (stored, sender.join().expect("thread"))
@@ -981,19 +990,20 @@ mod tests {
 
     #[test]
     fn a_password_the_check_refuses_anonymous_ftp_and_no_login_are_all_refused() {
-        let wrong = Login::new(crate::fixture::USER, "guessed");
+        let wrong = Login::new(fixture::USER, "guessed");
         let wrong = refused(FtpTransport::new("").logging_in(wrong));
         assert!(wrong.message.contains("530"), "{wrong}");
         assert!(!wrong.retryable, "{wrong}");
 
-        let anonymous = Login::new("anonymous", crate::fixture::SECRET.as_str());
+        let anonymous = Login::new("anonymous", fixture::SECRET.as_str());
         let anonymous = refused(FtpTransport::new("").logging_in(anonymous));
         assert!(anonymous.message.contains("anonymous"), "{anonymous}");
 
         let nothing = refused(FtpTransport::new(""));
         assert!(nothing.message.contains("log in first"), "{nothing}");
 
-        let (stored, admitted) = storing(FtpTransport::new("").logging_in(crate::fixture::login()));
-        assert!(stored && admitted.is_none(), "{admitted:?}");
+        let (stored, admitted) = storing(FtpTransport::new("").logging_in(fixture::login()));
+        assert!(stored, "{admitted:?}");
+        assert_matches!(admitted, None);
     }
 }

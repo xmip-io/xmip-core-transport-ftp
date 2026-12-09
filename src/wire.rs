@@ -34,15 +34,14 @@ impl Line {
     /// # Errors
     /// Where the socket could not be shared between the halves.
     pub fn plain(socket: TcpStream) -> Result<Self> {
-        let reading = socket
-            .try_clone()
-            .map_err(|e| classify("cloning the control connection", &e))?;
-        let writing = socket
-            .try_clone()
-            .map_err(|e| classify("cloning the control connection", &e))?;
+        let cloned = || {
+            socket
+                .try_clone()
+                .map_err(|e| classify("cloning the control connection", &e))
+        };
         Ok(Self {
-            reader: BufReader::new(Box::new(reading)),
-            writer: Box::new(writing),
+            reader: BufReader::new(Box::new(cloned()?)),
+            writer: Box::new(cloned()?),
             socket,
         })
     }

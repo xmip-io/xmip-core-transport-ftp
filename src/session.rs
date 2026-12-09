@@ -32,9 +32,8 @@ use transport::error::{Result, classify, protocol_error};
 use transport::socket;
 use transport::taken::Taken;
 
-use crate::listing::written;
-use crate::reply::format;
-use crate::store::Store;
+use crate::listing::write_facts;
+use crate::store::{Listed, Store};
 use crate::wire::{Data, Line};
 
 mod arrival;
@@ -73,6 +72,16 @@ pub struct Session {
     /// Whether `PROT P` guards the data connections.
     #[cfg(feature = "tls")]
     protected: bool,
+    /// A reply or a listing, written whole here to leave in one write.
+    sent: Vec<u8>,
+}
+
+/// What a listing asks for: the names alone (`NLST`, `LIST`), or each with
+/// its facts (`MLSD`).
+#[derive(Clone, Copy, Debug)]
+enum Asked {
+    Names,
+    Facts,
 }
 
 /// Everything but the check a login is asked of, which says nothing of
@@ -129,6 +138,7 @@ impl Session {
             tls: None,
             #[cfg(feature = "tls")]
             protected: false,
+            sent: Vec::new(),
         };
         session.reply(220, "xmip ready")?;
         Ok(session)
@@ -219,14 +229,14 @@ impl Session {
                         return Ok(Some(Event::Retrieved(argument)));
                     }
                 }
-                "NLST" | "LIST" => self.list(&argument, false)?,
-                "MLSD" => self.list(&argument, true)?,
+                "NLST" | "LIST" => self.list(&argument, Asked::Names)?,
+                "MLSD" => self.list(&argument, Asked::Facts)?,
                 "SIZE" => match self.store.stamp(&argument) {
-                    Some((size, _)) => self.reply(213, &size.to_string())?,
+                    Some((size, _)) => self.reply(213, size)?,
                     None => self.reply(550, "no such file")?,
                 },
                 "MDTM" => match self.store.stamp(&argument) {
-                    Some((_, modified)) => self.reply(213, &modified)?,
+                    Some((_, modified)) => self.reply(213, modified)?,
                     None => self.reply(550, "no such file")?,
                 },
                 "DELE" => {
@@ -284,8 +294,7 @@ impl Session {
             self.protected = level.eq_ignore_ascii_case("P");
             return self.reply(200, "protection set");
         }
-        let _ = level;
-        self.reply(534, "no TLS here")
+        self.reply(534, format_args!("no TLS here for PROT {level}"))
     }
 
     fn enter_passive(&mut self) -> Result<()> {
@@ -294,20 +303,16 @@ impl Session {
         let address = listener
             .local_addr()
             .map_err(|e| classify("reading the data address", &e))?;
-        let port = address.port();
-        let text = match address.ip() {
-            std::net::IpAddr::V4(ip) => {
-                let [a, b, c, d] = ip.octets();
-                format!(
-                    "Entering Passive Mode ({a},{b},{c},{d},{},{})",
-                    port / 256,
-                    port % 256
-                )
-            }
-            std::net::IpAddr::V6(_) => return Err(protocol_error("passive mode needs IPv4")),
+        let SocketAddr::V4(address) = address else {
+            return Err(protocol_error("passive mode needs IPv4"));
         };
+        let [a, b, c, d] = address.ip().octets();
+        let [high, low] = address.port().to_be_bytes();
         self.passive = Some(listener);
-        self.reply(227, &text)
+        self.reply(
+            227,
+            format_args!("Entering Passive Mode ({a},{b},{c},{d},{high},{low})"),
+        )
     }
 
     /// The data connection the client opened for the transfer just
@@ -348,8 +353,9 @@ impl Session {
     }
 
     /// The entries of the directory `argument` names, the top where it
-    /// names none: one name a line, or `MLSD`'s facts.
-    fn list(&mut self, argument: &str, facts: bool) -> Result<()> {
+    /// names none: one name a line, or `MLSD`'s facts, written whole and
+    /// sent in one write.
+    fn list(&mut self, argument: &str, asked: Asked) -> Result<()> {
         if self.passive.is_none() {
             return self.reply(425, "use PASV first");
         }
@@ -359,28 +365,34 @@ impl Session {
         }
         self.reply(150, "here comes the listing")?;
         let mut data = self.data()?;
-        for (name, file, size, modified) in self.store.list(directory) {
-            let line = if facts {
-                let own = name.rsplit('/').next().unwrap_or_default();
-                written(own, file, size, &modified)
-            } else {
-                name
+        self.sent.clear();
+        for Listed {
+            name,
+            kind,
+            modified,
+        } in self.store.list(directory)
+        {
+            let written = match asked {
+                Asked::Names => write!(self.sent, "{name}\r\n"),
+                Asked::Facts => {
+                    let own = name.rsplit('/').next().unwrap_or_default();
+                    write_facts(&mut self.sent, own, kind, &modified)
+                }
             };
-            data.write_all(format!("{line}\r\n").as_bytes())
-                .map_err(|e| classify("writing the listing", &e))?;
+            written.map_err(|e| classify("writing the listing", &e))?;
         }
+        data.write_all(&self.sent)
+            .map_err(|e| classify("writing the listing", &e))?;
         data.finish()?;
         self.reply(226, "transfer complete")
     }
 
-    fn reply(&mut self, code: u16, text: &str) -> Result<()> {
-        self.line
-            .writer
-            .write_all(&format(code, text))
-            .map_err(|e| classify("writing a reply", &e))?;
-        self.line
-            .writer
-            .flush()
-            .map_err(|e| classify("flushing a reply", &e))
+    /// `code text`, written whole and sent in one write.
+    fn reply(&mut self, code: u16, text: impl fmt::Display) -> Result<()> {
+        self.sent.clear();
+        write!(self.sent, "{code} {text}\r\n")
+            .and_then(|()| self.line.writer.write_all(&self.sent))
+            .and_then(|()| self.line.writer.flush())
+            .map_err(|e| classify("writing a reply", &e))
     }
 }

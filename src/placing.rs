@@ -59,15 +59,15 @@ impl Client {
     pub fn replace(&mut self, written: &str, target: &str) -> Result<()> {
         let mut deleted = false;
         loop {
-            let from = self.command(&format!("RNFR {written}"))?;
+            let from = self.command(format_args!("RNFR {written}"))?;
             if !from.is_intermediate() {
                 return Err(refused("the rename", &from));
             }
-            let to = self.command(&format!("RNTO {target}"))?;
+            let to = self.command(format_args!("RNTO {target}"))?;
             if to.is_completion() {
                 return Ok(());
             }
-            if deleted || !self.command(&format!("DELE {target}"))?.is_completion() {
+            if deleted || !self.command(format_args!("DELE {target}"))?.is_completion() {
                 return Err(refused("the rename", &to));
             }
             deleted = true;
@@ -104,6 +104,7 @@ impl Placing for Beside<'_, '_, '_> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::collections::BTreeMap;
     use std::time::Duration;
 
@@ -129,7 +130,7 @@ mod tests {
         let near = FtpTransport::new(address)
             .logging_in(crate::fixture::login())
             .timing_out_after(secs(2));
-        assert!(near.holds_back().is_some());
+        assert_matches!(near.holds_back(), Some(_));
         let sender = std::thread::spawn(move || {
             near.send("1.edi", b"UNB old")?;
             near.send("1.edi", b"UNB new")?;
@@ -156,12 +157,15 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(stored.len(), 2, "{events:?}");
-        assert!(stored.iter().all(|(origin, _)| origin.ends_with("/1.edi")));
-        assert_eq!(
-            (stored[0].1, stored[1].1),
-            (&b"UNB old"[..], &b"UNB new"[..])
+        let [(old_at, old), (new_at, new)] = stored.as_slice() else {
+            panic!("two stored: {events:?}");
+        };
+        assert!(
+            [old_at, new_at]
+                .iter()
+                .all(|origin| origin.ends_with("/1.edi"))
         );
+        assert_eq!((*old, *new), (&b"UNB old"[..], &b"UNB new"[..]));
         assert!(
             events.contains(&Event::Deleted("1.edi".to_string())),
             "the target deleted before the second rename: {events:?}"
