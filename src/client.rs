@@ -4,7 +4,9 @@
 //! open each time. Either is guarded where the client speaks FTPS
 //! (`secure.rs`).
 
-use std::io::{BufRead, BufReader, Write};
+use std::fmt;
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::TcpStream;
 use std::time::Duration;
 
 use transport::error::{Result, TransportError, classify};
@@ -19,8 +21,11 @@ use crate::wire::{Data, Line};
 
 /// One logged-in control connection, kept between transfers while the
 /// server keeps it open.
+#[derive(Debug)]
 pub struct Client {
     line: Line,
+    /// The server a guarded transfer checks the certificate of.
+    #[cfg(feature = "tls")]
     server: String,
     timeout: Option<Duration>,
     /// Whether the server answers `MLSD`; asked once, by the first listing.
@@ -28,6 +33,10 @@ pub struct Client {
     /// The login's own TLS settings, where it speaks FTPS.
     #[cfg(feature = "tls")]
     secured: Option<tls::ClientSettings>,
+    /// A command as it goes out, written whole here first so it leaves in
+    /// one write; kept for the next, and emptied once sent, so a `PASS`
+    /// leaves no password behind in it.
+    sent: Vec<u8>,
 }
 
 impl Client {
@@ -38,17 +47,25 @@ impl Client {
     /// Where the server could not be reached, did not greet, or refused the
     /// login.
     pub fn connect(server: &str, login: Option<&Login>, timeout: Option<Duration>) -> Result<Self> {
+        let mut client = Self::greeted(server, timeout)?;
+        client.logged_in(login)?;
+        Ok(client)
+    }
+
+    /// The control connection to `server`, in the clear, its greeting read.
+    fn greeted(server: &str, timeout: Option<Duration>) -> Result<Self> {
         let stream = socket::connect_tcp(server, timeout)?;
         let mut client = Self {
             line: Line::plain(stream)?,
+            #[cfg(feature = "tls")]
             server: server.to_string(),
             timeout,
             listing: None,
             #[cfg(feature = "tls")]
             secured: None,
+            sent: Vec::new(),
         };
-        client.greeted()?;
-        client.logged_in(login)?;
+        client.completion("the greeting")?;
         Ok(client)
     }
 
@@ -66,76 +83,52 @@ impl Client {
         secured: &tls::ClientSettings,
     ) -> Result<Self> {
         let secured = secured.login()?;
-        let stream = socket::connect_tcp(server, timeout)?;
-        let mut plain = Self {
-            line: Line::plain(stream)?,
-            server: server.to_string(),
-            timeout,
-            listing: None,
-            secured: Some(secured.clone()),
-        };
-        plain.greeted()?;
-        let auth = plain.command("AUTH TLS")?;
+        let mut plain = Self::greeted(server, timeout)?;
+        let auth = plain.command(format_args!("AUTH TLS"))?;
         if auth.code != 234 {
             return Err(refused("TLS", &auth));
         }
         let mut client = Self {
             line: secure::control(&secured, server, plain.line)?,
+            secured: Some(secured),
             ..plain
         };
         client.logged_in(login)?;
         for command in ["PBSZ 0", "PROT P"] {
-            let reply = client.command(command)?;
-            if !reply.is_completion() {
-                return Err(refused("data protection", &reply));
-            }
+            client.completed(format_args!("{command}"), "data protection")?;
         }
         Ok(client)
-    }
-
-    fn greeted(&mut self) -> Result<()> {
-        let greeting = reply::read(&mut self.line.reader)?;
-        if greeting.is_completion() {
-            Ok(())
-        } else {
-            Err(refused("the greeting", &greeting))
-        }
     }
 
     fn logged_in(&mut self, login: Option<&Login>) -> Result<()> {
         if let Some(login) = login {
             self.presented(login)?;
         }
-        self.completed("TYPE I", "binary mode")
+        self.completed(format_args!("TYPE I"), "binary mode")
     }
 
     /// `USER`, and `PASS` where the server asks for one.
     fn presented(&mut self, login: &Login) -> Result<()> {
-        let user = self.command(&format!("USER {}", login.user))?;
+        let user = self.command(format_args!("USER {}", login.user))?;
         if user.is_intermediate() {
-            let pass = self.command(&format!("PASS {}", login.password))?;
-            if !pass.is_completion() {
-                return Err(refused("the login", &pass));
-            }
+            self.completed(format_args!("PASS {}", login.password), "the login")?;
         } else if !user.is_completion() {
             return Err(refused("the user", &user));
         }
         Ok(())
     }
 
-    /// Send one command and read its reply.
+    /// Send one command and read its reply. A reply waits on each command,
+    /// so each is flushed as it is written.
     ///
     /// # Errors
     /// Where the control connection broke.
-    pub fn command(&mut self, command: &str) -> Result<Reply> {
-        self.line
-            .writer
-            .write_all(format!("{command}\r\n").as_bytes())
-            .map_err(|e| classify("writing a command", &e))?;
-        self.line
-            .writer
-            .flush()
-            .map_err(|e| classify("flushing a command", &e))?;
+    pub fn command(&mut self, command: fmt::Arguments<'_>) -> Result<Reply> {
+        let sent = write!(self.sent, "{command}\r\n")
+            .and_then(|()| self.line.writer.write_all(&self.sent))
+            .and_then(|()| self.line.writer.flush());
+        self.sent.clear();
+        sent.map_err(|e| classify("sending a command", &e))?;
         reply::read(&mut self.line.reader)
     }
 
@@ -144,17 +137,13 @@ impl Client {
     /// # Errors
     /// Where the server refused the directory or the connection broke.
     pub fn change_directory(&mut self, directory: &str) -> Result<()> {
-        self.completed(&format!("CWD {directory}"), "the directory")
+        self.completed(format_args!("CWD {directory}"), "the directory")
     }
 
     /// Send `command` and hold its reply to a completion.
-    fn completed(&mut self, command: &str, what: &str) -> Result<()> {
+    fn completed(&mut self, command: fmt::Arguments<'_>, what: &str) -> Result<()> {
         let reply = self.command(command)?;
-        if reply.is_completion() {
-            Ok(())
-        } else {
-            Err(refused(what, &reply))
-        }
+        reply.is_completion().ok_or_else(|| refused(what, &reply))
     }
 
     /// Store `outgoing`'s body as `name` in the current directory, written
@@ -166,7 +155,7 @@ impl Client {
     /// Where the server refused the store, or the body or the data
     /// connection broke.
     pub fn store(&mut self, name: &str, outgoing: &transport::Outgoing<'_>) -> Result<()> {
-        let mut data = self.opened(&format!("STOR {name}"), "the store")?;
+        let mut data = self.opened(format_args!("STOR {name}"), "the store")?;
         let written = outgoing.write_to(&mut data).and_then(|_| data.finish());
         // Its completion read either way, so the control connection stays
         // in step and what a failed store left can be deleted.
@@ -181,7 +170,7 @@ impl Client {
     /// # Errors
     /// Where the file is not there or the data connection could not open.
     pub fn retrieving(&mut self, name: &str) -> Result<Data> {
-        self.opened(&format!("RETR {name}"), "the retrieve")
+        self.opened(format_args!("RETR {name}"), "the retrieve")
     }
 
     /// The server's completion of a retrieve whose data connection was read
@@ -198,16 +187,32 @@ impl Client {
     /// # Errors
     /// Where the listing was refused or the data connection broke.
     pub fn names_in(&mut self, directory: Option<&str>) -> Result<Vec<String>> {
-        let command = directory.map_or_else(|| "NLST".to_string(), |dir| format!("NLST {dir}"));
-        let data = self.opened(&command, "the listing")?;
-        let names = BufReader::new(data)
-            .lines()
-            .map_while(std::result::Result::ok)
+        let data = match directory {
+            Some(directory) => self.opened(format_args!("NLST {directory}"), "the listing")?,
+            None => self.opened(format_args!("NLST"), "the listing")?,
+        };
+        Ok(self
+            .listed(data)?
+            .into_iter()
             .filter(|line| !line.is_empty())
-            .map(|line| line.rsplit('/').next().unwrap_or_default().to_string())
-            .collect();
-        self.completion("the listing")?;
-        Ok(names)
+            .map(|line| match line.rsplit_once('/') {
+                Some((_, name)) => name.to_string(),
+                None => line,
+            })
+            .collect())
+    }
+
+    /// The lines a listing's data connection carries, read to its end, and
+    /// the server's completion after them, read either way so the control
+    /// connection stays in step. A connection that broke is an error, never
+    /// a shorter listing.
+    fn listed(&mut self, data: Data) -> Result<Vec<String>> {
+        let lines = BufReader::new(data)
+            .lines()
+            .collect::<io::Result<Vec<String>>>()
+            .map_err(|e| classify("reading the listing", &e));
+        let completed = self.completion("the listing");
+        lines.and_then(|lines| completed.map(|()| lines))
     }
 
     /// The names in the current directory, one per line of `NLST`.
@@ -227,16 +232,12 @@ impl Client {
     pub fn listing(&mut self) -> Result<Vec<listing::Entry>> {
         if self.listing != Some(false) {
             let data = self.passive()?;
-            let opened = self.command("MLSD")?;
+            let opened = self.command(format_args!("MLSD"))?;
             if opened.is_preliminary() {
                 self.listing = Some(true);
                 let data = self.guarded(data)?;
-                let lines: Vec<String> = BufReader::new(data)
-                    .lines()
-                    .map_while(std::result::Result::ok)
-                    .collect();
-                self.completion("the listing")?;
-                return Ok(lines
+                return Ok(self
+                    .listed(data)?
                     .iter()
                     .filter_map(|line| listing::fact_line(line))
                     .collect());
@@ -246,8 +247,9 @@ impl Client {
             }
             self.listing = Some(false);
         }
-        let mut entries = Vec::new();
-        for name in self.names()? {
+        let names = self.names()?;
+        let mut entries = Vec::with_capacity(names.len());
+        for name in names {
             let stamp = self.stamp(&name)?;
             entries.push(listing::Entry::file(name, stamp));
         }
@@ -261,8 +263,8 @@ impl Client {
     /// # Errors
     /// Where the control connection broke.
     pub fn stamp(&mut self, name: &str) -> Result<Option<Stamp>> {
-        let size = self.command(&format!("SIZE {name}"))?;
-        let time = self.command(&format!("MDTM {name}"))?;
+        let size = self.command(format_args!("SIZE {name}"))?;
+        let time = self.command(format_args!("MDTM {name}"))?;
         let answered = |reply: &Reply| (reply.code == 213).then(|| reply.text.trim().to_string());
         Ok(Stamp::of(answered(&size), answered(&time)))
     }
@@ -272,16 +274,7 @@ impl Client {
     /// # Errors
     /// Where the server refused.
     pub fn delete(&mut self, name: &str) -> Result<()> {
-        self.completed(&format!("DELE {name}"), "the delete")
-    }
-
-    /// The reply to `command`: what the claim's directory operations need
-    /// to tell a refusal from a failure.
-    ///
-    /// # Errors
-    /// Where the control connection broke.
-    pub fn asked(&mut self, command: &str) -> Result<Reply> {
-        self.command(command)
+        self.completed(format_args!("DELE {name}"), "the delete")
     }
 
     /// Rename `from` to `to`: `RNFR`, then `RNTO`. The reply that ended it:
@@ -290,11 +283,11 @@ impl Client {
     /// # Errors
     /// Where the control connection broke.
     pub fn rename(&mut self, from: &str, to: &str) -> Result<Reply> {
-        let asked = self.command(&format!("RNFR {from}"))?;
+        let asked = self.command(format_args!("RNFR {from}"))?;
         if !asked.is_intermediate() {
             return Ok(asked);
         }
-        self.command(&format!("RNTO {to}"))
+        self.command(format_args!("RNTO {to}"))
     }
 
     /// Say goodbye.
@@ -302,12 +295,12 @@ impl Client {
     /// # Errors
     /// Where the control connection was already gone.
     pub fn quit(mut self) -> Result<()> {
-        self.command("QUIT").map(|_| ())
+        self.command(format_args!("QUIT")).map(|_| ())
     }
 
     /// A data connection for `command`, opened once the server said it is
     /// about to transfer.
-    fn opened(&mut self, command: &str, what: &str) -> Result<Data> {
+    fn opened(&mut self, command: fmt::Arguments<'_>, what: &str) -> Result<Data> {
         let data = self.passive()?;
         let opened = self.command(command)?;
         if !opened.is_preliminary() {
@@ -316,35 +309,42 @@ impl Client {
         self.guarded(data)
     }
 
-    fn passive(&mut self) -> Result<std::net::TcpStream> {
-        let reply = self.command("PASV")?;
+    fn passive(&mut self) -> Result<TcpStream> {
+        let reply = self.command(format_args!("PASV"))?;
         if reply.code != 227 {
             return Err(refused("passive mode", &reply));
         }
         // The connect is bounded as well as the reads. It was bare until
         // 2026-09-21, and a machine out of ephemeral ports waited without end.
-        socket::connect_tcp(&reply.passive_address()?, self.timeout)
+        // The address is written out here, where the socket helper reads one.
+        let address = reply.passive_address()?.to_string();
+        socket::connect_tcp(&address, self.timeout)
     }
 
     /// `socket` as this client's transfers speak: guarded where it speaks
     /// FTPS.
-    #[allow(clippy::unnecessary_wraps)]
-    fn guarded(&self, socket: std::net::TcpStream) -> Result<Data> {
+    #[cfg_attr(
+        not(feature = "tls"),
+        expect(
+            clippy::unnecessary_wraps,
+            clippy::unused_self,
+            reason = "the build with tls guards the socket where this client speaks FTPS, and \
+                      both builds share one signature"
+        )
+    )]
+    fn guarded(&self, socket: TcpStream) -> Result<Data> {
         #[cfg(feature = "tls")]
         if let Some(settings) = &self.secured {
             return Ok(Data::over(secure::data(settings, &self.server, socket)?));
         }
-        let _ = &self.server;
         Ok(Data::plain(socket))
     }
 
+    /// The reply the server sends unasked — its greeting, a transfer's
+    /// completion — held to a completion.
     fn completion(&mut self, what: &str) -> Result<()> {
         let reply = reply::read(&mut self.line.reader)?;
-        if reply.is_completion() {
-            Ok(())
-        } else {
-            Err(refused(what, &reply))
-        }
+        reply.is_completion().ok_or_else(|| refused(what, &reply))
     }
 }
 

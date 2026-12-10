@@ -8,6 +8,7 @@
 //! the `tls` feature). Everything above this file speaks to a [`Line`] and a
 //! [`Data`] and never asks which.
 
+use std::fmt;
 use std::io::{self, BufReader, Read, Write};
 use std::net::TcpStream;
 
@@ -33,17 +34,25 @@ impl Line {
     /// # Errors
     /// Where the socket could not be shared between the halves.
     pub fn plain(socket: TcpStream) -> Result<Self> {
-        let reading = socket
-            .try_clone()
-            .map_err(|e| classify("cloning the control connection", &e))?;
-        let writing = socket
-            .try_clone()
-            .map_err(|e| classify("cloning the control connection", &e))?;
+        let cloned = || {
+            socket
+                .try_clone()
+                .map_err(|e| classify("cloning the control connection", &e))
+        };
         Ok(Self {
-            reader: BufReader::new(Box::new(reading)),
-            writer: Box::new(writing),
+            reader: BufReader::new(Box::new(cloned()?)),
+            writer: Box::new(cloned()?),
             socket,
         })
+    }
+}
+
+/// The socket alone: the halves over it may be TLS's, which say nothing.
+impl fmt::Debug for Line {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Line")
+            .field("socket", &self.socket)
+            .finish_non_exhaustive()
     }
 }
 
@@ -88,6 +97,13 @@ impl Data {
         self.0
             .finish()
             .map_err(|e| classify("ending the transfer", &e))
+    }
+}
+
+/// Nothing of the stream, plain or TLS's, which says nothing.
+impl fmt::Debug for Data {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Data").finish_non_exhaustive()
     }
 }
 

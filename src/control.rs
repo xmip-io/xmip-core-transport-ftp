@@ -23,6 +23,7 @@
 //! own server refuses such an `RNTO` (`session.rs`).
 
 use std::io::{self, Read};
+use std::mem::DropGuard;
 use std::sync::{Arc, Mutex, MutexGuard};
 use xcore::lock::Locked;
 
@@ -33,9 +34,11 @@ use transport::{Acknowledgement, Arrived};
 
 use crate::client::{Client, refused};
 use crate::listing::Stamp;
+use crate::reply::Reply;
 use crate::wire::Data;
 
 /// The client, and whether a transfer is running on it.
+#[derive(Debug)]
 struct Line {
     /// `None` once a transfer was left half read: the control connection
     /// then owes a reply nobody will read, so it carries nothing more.
@@ -43,9 +46,18 @@ struct Line {
     transferring: bool,
 }
 
+impl Line {
+    /// The client, unless a transfer left it half read.
+    fn client(&mut self) -> Result<&mut Client> {
+        self.client
+            .as_mut()
+            .ok_or_else(|| protocol_error("the control connection was left mid-transfer"))
+    }
+}
+
 /// A logged-in control connection, kept by the pool and shared with the
 /// arrivals of the receive that listed on it.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Control(Arc<Mutex<Line>>);
 
 impl Control {
@@ -73,11 +85,7 @@ impl Control {
                 "a retrieve is running on the control connection",
             ));
         }
-        let client = line
-            .client
-            .as_mut()
-            .ok_or_else(|| protocol_error("the control connection was left mid-transfer"))?;
-        act(client)
+        act(line.client()?)
     }
 
     /// The file claimed as `claimed`, listed on this connection, as an
@@ -93,10 +101,8 @@ impl Control {
         let control = self.clone();
         let body = transport::body::opened(move || {
             let data = control.retrieving(&claimed)?;
-            Ok(Transfer {
-                control,
-                data: Some(data),
-            })
+            let open = Open::new((data, control), |(_, control)| control.abandoned());
+            Ok(Transfer { open: Some(open) })
         });
         Arrived::new(origin, body, acknowledgement).detected()
     }
@@ -113,11 +119,7 @@ impl Control {
     fn retrieved(&self) -> Result<()> {
         let mut line = self.line();
         line.transferring = false;
-        let client = line
-            .client
-            .as_mut()
-            .ok_or_else(|| protocol_error("the control connection was left mid-transfer"))?;
-        client.retrieved()
+        line.client()?.retrieved()
     }
 
     /// A transfer left half read: the connection is let go.
@@ -163,35 +165,42 @@ impl ClaimSite for Control {
     /// directory inside it.
     fn take_turn(&self, turn: &str, claimant: &str) -> Result<bool> {
         self.with(|client| {
-            let made = client.asked(&format!("MKD {turn}"))?;
+            let made = client.command(format_args!("MKD {turn}"))?;
             if made.is_transient() {
                 return Err(refused("the turn", &made));
             }
             if !made.is_completion() {
                 return Ok(false);
             }
-            let held = client.asked(&format!("MKD {turn}/{claimant}"))?;
+            let held = client.command(format_args!("MKD {turn}/{claimant}"))?;
             if held.is_completion() {
                 return Ok(true);
             }
-            let _ = client.asked(&format!("RMD {turn}"))?;
+            // The turn goes again. Where its removal is refused too, the
+            // holder's refusal is the one said, and the turn is left naming
+            // nobody, which no recovery drops (reported with the file
+            // transport's partial turn, 2026-12-09).
+            let _removed: Reply = client.command(format_args!("RMD {turn}"))?;
             Err(refused("the turn's holder", &held))
         })
     }
 
+    /// Nobody where the server refuses to list the turn, which is gone; an
+    /// error where it could not be asked or asks again later.
     fn holder(&self, turn: &str) -> Result<Option<String>> {
-        self.with(|client| {
-            Ok(client
-                .names_in(Some(turn))
-                .ok()
-                .and_then(|mut names| names.pop()))
+        self.with(|client| match client.names_in(Some(turn)) {
+            Ok(mut names) => Ok(names.pop()),
+            Err(refused) if !refused.retryable => Ok(None),
+            Err(unasked) => Err(unasked),
         })
     }
 
     fn drop_turn(&self, turn: &str, claimant: &str) -> Result<()> {
         self.with(|client| {
-            let _ = client.asked(&format!("RMD {turn}/{claimant}"))?;
-            let removed = client.asked(&format!("RMD {turn}"))?;
+            // The holder's directory may be gone already; whether the turn
+            // went is what the turn's own removal answers.
+            let _holder: Reply = client.command(format_args!("RMD {turn}/{claimant}"))?;
+            let removed = client.command(format_args!("RMD {turn}"))?;
             if removed.is_transient() {
                 return Err(refused("removing the turn", &removed));
             }
@@ -211,7 +220,7 @@ impl ClaimSite for Control {
 
     fn restore(&self, claimed: &str, dropped: &str) -> Result<Restore> {
         self.with(|client| {
-            if client.asked(&format!("SIZE {dropped}"))?.code == 213 {
+            if client.command(format_args!("SIZE {dropped}"))?.code == 213 {
                 return Ok(Restore::Kept(format!(
                     "returning {dropped}: a file of that name was dropped since"
                 )));
@@ -220,7 +229,7 @@ impl ClaimSite for Control {
             if renamed.is_completion() {
                 return Ok(Restore::Back);
             }
-            if client.asked(&format!("SIZE {claimed}"))?.code == 213 {
+            if client.command(format_args!("SIZE {claimed}"))?.code == 213 {
                 return Ok(Restore::Kept(format!(
                     "returning {dropped}: the server answered {} {}",
                     renamed.code, renamed.text
@@ -232,13 +241,10 @@ impl ClaimSite for Control {
 
     fn delete(&self, name: &str) -> Result<()> {
         self.with(|client| {
-            let deleted = client.asked(&format!("DELE {name}"))?;
+            let deleted = client.command(format_args!("DELE {name}"))?;
             // 550: gone already, consumed, which is what was asked.
-            if deleted.is_completion() || deleted.code == 550 {
-                Ok(())
-            } else {
-                Err(refused("the delete", &deleted))
-            }
+            (deleted.is_completion() || deleted.code == 550)
+                .ok_or_else(|| refused("the delete", &deleted))
         })
     }
 }
@@ -246,30 +252,29 @@ impl ClaimSite for Control {
 /// One file's transfer, opened by its body's first read: the data
 /// connection read to its end, the server's completion read after it.
 struct Transfer {
-    control: Control,
     /// `None` once the data connection ended.
-    data: Option<Data>,
+    open: Option<Open>,
 }
+
+/// A transfer's data connection and the control connection it runs on,
+/// which is let go ([`Control::abandoned`]) where the transfer is dropped
+/// before the data connection ended.
+type Open = DropGuard<(Data, Control), fn((Data, Control))>;
 
 impl Read for Transfer {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let Some(data) = self.data.as_mut() else {
+        let Some((data, _)) = self.open.as_deref_mut() else {
             return Ok(0);
         };
         let read = data.read(buffer)?;
-        if read == 0 {
+        if read == 0
+            && let Some(open) = self.open.take()
+        {
             // Stream mode ends a file by closing its data connection.
-            self.data = None;
-            self.control.retrieved().map_err(io::Error::other)?;
+            let (data, control) = DropGuard::dismiss(open);
+            drop(data);
+            control.retrieved().map_err(io::Error::other)?;
         }
         Ok(read)
-    }
-}
-
-impl Drop for Transfer {
-    fn drop(&mut self) {
-        if self.data.is_some() {
-            self.control.abandoned();
-        }
     }
 }

@@ -2,6 +2,7 @@
 //! or several, and the passive-mode address a `227` carries.
 
 use std::io::BufRead;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use net::{read, reply};
 use transport::error::{Result, protocol_error};
@@ -39,24 +40,33 @@ impl Reply {
         self.code / 100 == 4
     }
 
-    /// The `h1,h2,h3,h4,p1,p2` a `227 Entering Passive Mode` carries, as
-    /// `host:port`.
+    /// The `h1,h2,h3,h4,p1,p2` a `227 Entering Passive Mode` carries: six
+    /// bytes, the port's high one first.
     ///
     /// # Errors
-    /// A 227 without six numbers in it.
-    pub fn passive_address(&self) -> Result<String> {
-        let open = self.text.find('(').map_or(0, |at| at + 1);
-        let digits: Vec<u16> = self.text[open..]
-            .trim_start()
+    /// A 227 without six numbers in it, or with one that is no byte.
+    pub fn passive_address(&self) -> Result<SocketAddrV4> {
+        let numbers = self
+            .text
+            .split_once('(')
+            .map_or(self.text.as_str(), |(_, inside)| inside);
+        let mut parts = numbers
             .split(|c: char| !c.is_ascii_digit())
-            .filter(|part| !part.is_empty())
-            .filter_map(|part| part.parse().ok())
-            .take(6)
-            .collect();
-        match digits.as_slice() {
-            [h1, h2, h3, h4, p1, p2] => Ok(format!("{h1}.{h2}.{h3}.{h4}:{}", p1 * 256 + p2)),
-            _ => Err(protocol_error("a 227 without a passive address in it")),
+            .filter(|part| !part.is_empty());
+        let mut bytes = [0_u8; 6];
+        for byte in &mut bytes {
+            let part = parts
+                .next()
+                .ok_or_else(|| protocol_error("a 227 without a passive address in it"))?;
+            *byte = part
+                .parse()
+                .map_err(|e| protocol_error(format!("a 227 whose {part} is no byte: {e}")))?;
         }
+        let [h1, h2, h3, h4, p1, p2] = bytes;
+        Ok(SocketAddrV4::new(
+            Ipv4Addr::new(h1, h2, h3, h4),
+            u16::from_be_bytes([p1, p2]),
+        ))
     }
 }
 
@@ -66,18 +76,24 @@ impl Reply {
 /// A connection that closed, or a line that does not open with a code
 /// (`net::reply::code`).
 pub fn read(reader: &mut impl BufRead) -> Result<Reply> {
-    let first = line(reader)?;
-    let (code, continued) = reply::code(&first)?;
-    let mut text = first.get(4..).unwrap_or_default().to_string();
+    let mut text = line(reader)?;
+    let (code, continued) = reply::code(&text)?;
+    // The code and its separator go, the line's own text kept in place; a
+    // line of the code alone keeps none.
+    let cut = if text.is_char_boundary(4) {
+        4
+    } else {
+        text.len()
+    };
+    text.drain(..cut);
     if continued {
         loop {
             let next = line(reader)?;
+            text.push('\n');
             if reply::code(&next).ok() == Some((code, false)) {
-                text.push('\n');
                 text.push_str(next.get(4..).unwrap_or_default());
                 break;
             }
-            text.push('\n');
             text.push_str(&next);
         }
     }
@@ -88,14 +104,10 @@ fn line(reader: &mut impl BufRead) -> Result<String> {
     read::line(reader)?.ok_or_else(|| protocol_error("the peer closed the control connection"))
 }
 
-/// `code text` as the server writes it.
-#[must_use]
-pub fn format(code: u16, text: &str) -> Vec<u8> {
-    format!("{code} {text}\r\n").into_bytes()
-}
-
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -108,9 +120,11 @@ mod tests {
             read(&mut &b"211-Features:\r\n UTF8\r\n211 End\r\n215 next\r\n"[..]).expect("multi");
         assert_eq!(multi.code, 211);
         assert_eq!(multi.text, "Features:\n UTF8\nEnd");
-        assert!(read(&mut &b"hello\r\n"[..]).is_err());
-        assert!(read(&mut &b""[..]).is_err());
-        assert!(read(&mut &b"999 no\r\n"[..]).is_err());
+        let bare = read(&mut &b"200\r\n"[..]).expect("a code alone");
+        assert_eq!((bare.code, bare.text.as_str()), (200, ""));
+        assert_matches!(read(&mut &b"hello\r\n"[..]), Err(_));
+        assert_matches!(read(&mut &b""[..]), Err(_));
+        assert_matches!(read(&mut &b"999 no\r\n"[..]), Err(_));
     }
 
     #[test]
@@ -119,17 +133,33 @@ mod tests {
             code: 227,
             text: "Entering Passive Mode (127,0,0,1,195,80).".into(),
         };
-        assert_eq!(reply.passive_address().expect("address"), "127.0.0.1:50000");
+        let address = reply.passive_address().expect("address");
+        assert_eq!(address.to_string(), "127.0.0.1:50000");
         let bare = Reply {
             code: 227,
             text: "=127,0,0,1,4,1".into(),
         };
-        assert_eq!(bare.passive_address().expect("address"), "127.0.0.1:1025");
+        let address = bare.passive_address().expect("address");
+        assert_eq!(address.to_string(), "127.0.0.1:1025");
         let none = Reply {
             code: 227,
             text: "Entering Passive Mode".into(),
         };
-        assert!(none.passive_address().is_err());
+        assert_matches!(none.passive_address(), Err(_));
+        let overflowing = Reply {
+            code: 227,
+            text: "Entering Passive Mode (127,0,0,1,300,0)".into(),
+        };
+        assert_matches!(
+            overflowing.passive_address(),
+            Err(_),
+            "refused, not wrapped"
+        );
+        let host = Reply {
+            code: 227,
+            text: "Entering Passive Mode (127,0,0,256,4,1)".into(),
+        };
+        assert_matches!(host.passive_address(), Err(_), "a host part is a byte");
         assert!(
             Reply {
                 code: 421,

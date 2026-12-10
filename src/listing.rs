@@ -3,6 +3,8 @@
 //! (RFC 3659), from `MLSD`'s facts or from `SIZE` and `MDTM`, which write
 //! them alike, so the two compare.
 
+use std::io;
+
 /// What says a listed file is unchanged: its size and its modification
 /// time, as the server writes them; either may be missing where the server
 /// does not say.
@@ -46,55 +48,83 @@ impl Entry {
 #[must_use]
 pub fn fact_line(line: &str) -> Option<Entry> {
     let (facts, name) = line.split_once(' ')?;
-    let mut kind = None;
+    let mut kind = "file";
     let (mut size, mut modified) = (None, None);
+    // A fact's name and the type's value are compared in any case, as they
+    // stand rather than lowered into a copy.
     for fact in facts.split(';').filter(|fact| !fact.is_empty()) {
         let (key, value) = fact.split_once('=')?;
-        match key.to_ascii_lowercase().as_str() {
-            "type" => kind = Some(value.to_ascii_lowercase()),
-            "size" => size = Some(value.to_string()),
-            "modify" => modified = Some(value.to_string()),
-            _ => {}
+        if key.eq_ignore_ascii_case("type") {
+            kind = value;
+        } else if key.eq_ignore_ascii_case("size") {
+            size = Some(value.to_string());
+        } else if key.eq_ignore_ascii_case("modify") {
+            modified = Some(value.to_string());
         }
     }
-    let kind = kind.unwrap_or_else(|| "file".to_string());
-    if kind == "cdir" || kind == "pdir" || name.is_empty() {
+    if kind.eq_ignore_ascii_case("cdir") || kind.eq_ignore_ascii_case("pdir") || name.is_empty() {
         return None;
     }
     Some(Entry {
         name: name.to_string(),
-        file: kind == "file",
+        file: kind.eq_ignore_ascii_case("file"),
         stamp: Stamp::of(size, modified),
     })
 }
 
-/// The `MLSD` line of an entry, as a server writes it.
-#[must_use]
-pub fn written(name: &str, file: bool, size: usize, modified: &str) -> String {
-    if file {
-        format!("type=file;size={size};modify={modified}; {name}")
-    } else {
-        format!("type=dir;modify={modified}; {name}")
+/// What a server lists: a file of its size, or a directory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    File(usize),
+    Directory,
+}
+
+/// The `MLSD` line of an entry, as a server writes it, its line end
+/// included, onto `out`.
+///
+/// # Errors
+/// Where `out` could not be written.
+pub fn write_facts(
+    out: &mut impl io::Write,
+    name: &str,
+    kind: Kind,
+    modified: &str,
+) -> io::Result<()> {
+    match kind {
+        Kind::File(size) => write!(out, "type=file;size={size};modify={modified}; {name}\r\n"),
+        Kind::Directory => write!(out, "type=dir;modify={modified}; {name}\r\n"),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
+
+    /// The line `write_facts` writes, its line end taken off as a client
+    /// reads it.
+    fn written(name: &str, kind: Kind, modified: &str) -> String {
+        let mut out = Vec::new();
+        write_facts(&mut out, name, kind, modified).expect("written");
+        let line = String::from_utf8(out).expect("text");
+        line.trim_end().to_string()
+    }
 
     #[test]
     fn a_fact_line_reads_back_as_written_and_a_directory_is_no_file() {
-        let file = fact_line(&written("order.edi", true, 12, "20261013120000")).expect("a file");
+        let line = written("order.edi", Kind::File(12), "20261013120000");
+        let file = fact_line(&line).expect("a file");
         assert_eq!(file.name, "order.edi");
         assert!(file.file);
         assert_eq!(
             file.stamp,
             Stamp::of(Some("12".into()), Some("20261013120000".into()))
         );
-        let turn = fact_line(&written("a.xmip-claim", false, 0, "1")).expect("a directory");
+        let turn = fact_line(&written("a.xmip-claim", Kind::Directory, "1")).expect("a directory");
         assert!(!turn.file);
-        assert!(fact_line("type=cdir; .").is_none());
-        assert!(fact_line("nonsense").is_none());
+        assert_matches!(fact_line("type=cdir; ."), None);
+        assert_matches!(fact_line("nonsense"), None);
         assert_eq!(
             fact_line("Type=File;Size=3; spaced name.edi").map(|entry| entry.name),
             Some("spaced name.edi".to_string())

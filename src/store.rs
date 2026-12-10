@@ -11,11 +11,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use xcore::lock::Locked;
 
+use crate::listing::Kind;
+
 /// The files and directories; cloned, the same ones.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Store(Arc<Mutex<Held>>);
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Held {
     /// Each file: its bytes, and the write that last stamped it.
     files: BTreeMap<String, (Vec<u8>, u64)>,
@@ -29,9 +31,15 @@ impl Held {
     }
 }
 
-/// One entry of a listing: its name, whether it is a file, its size and
-/// its modification time as `MDTM` writes it.
-pub type Listed = (String, bool, usize, String);
+/// One entry of a listing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Listed {
+    pub name: String,
+    /// A file of its size, or a directory.
+    pub kind: Kind,
+    /// Its modification time, as `MDTM` writes it.
+    pub modified: String,
+}
 
 impl Store {
     /// A store holding `files`, none of them written since.
@@ -62,7 +70,9 @@ impl Store {
     /// `name` written whole as `bytes`, replacing what was there.
     pub fn write(&self, name: &str, bytes: Vec<u8>) {
         let mut held = self.held();
-        held.writes += 1;
+        // A store held in memory makes far fewer than 2^64 writes; were it to
+        // make more, the count wraps and a stamp repeats one long since gone.
+        held.writes = held.writes.wrapping_add(1);
         let written = held.writes;
         held.files.insert(name.to_string(), (bytes, written));
     }
@@ -93,17 +103,27 @@ impl Store {
                 .and_then(|rest| rest.strip_prefix('/'))
                 .is_some_and(|rest| !rest.is_empty() && !rest.contains('/')),
         };
-        let files = held
-            .files
-            .iter()
-            .filter(|(name, _)| within(name))
-            .map(|(name, (bytes, written))| (name.clone(), true, bytes.len(), modified(*written)));
+        let files =
+            held.files
+                .iter()
+                .filter(|(name, _)| within(name))
+                .map(|(name, (bytes, written))| Listed {
+                    name: name.clone(),
+                    kind: Kind::File(bytes.len()),
+                    modified: modified(*written),
+                });
         let directories = held
             .directories
             .iter()
             .filter(|name| within(name))
-            .map(|name| (name.clone(), false, 0, modified(0)));
-        files.chain(directories).collect()
+            .map(|name| Listed {
+                name: name.clone(),
+                kind: Kind::Directory,
+                modified: modified(0),
+            });
+        let listed = files.chain(directories).collect();
+        drop(held);
+        listed
     }
 
     /// Make the directory `name`: `false` where anything of that name
