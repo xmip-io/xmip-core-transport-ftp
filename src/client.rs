@@ -124,7 +124,18 @@ impl Client {
     /// # Errors
     /// Where the control connection broke.
     pub fn command(&mut self, command: fmt::Arguments<'_>) -> Result<Reply> {
-        let sent = write!(self.sent, "{command}\r\n")
+        let sent = write!(self.sent, "{command}")
+            .and_then(|()| {
+                if self
+                    .sent
+                    .iter()
+                    .any(|byte| matches!(byte, b'\r' | b'\n' | 0))
+                {
+                    return Err(io::Error::from(io::ErrorKind::InvalidInput));
+                }
+                self.sent.extend_from_slice(b"\r\n");
+                Ok(())
+            })
             .and_then(|()| self.line.writer.write_all(&self.sent))
             .and_then(|()| self.line.writer.flush());
         self.sent.clear();
