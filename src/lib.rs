@@ -79,6 +79,8 @@ use std::borrow::Cow;
 #[cfg(feature = "default")]
 use std::net::TcpListener;
 #[cfg(feature = "default")]
+use std::sync::LazyLock;
+#[cfg(feature = "default")]
 use std::time::Duration;
 
 #[cfg(feature = "default")]
@@ -118,10 +120,7 @@ pub const PORT: u16 = 21;
 /// Nobody: the login a password identity fills where the address names no
 /// user, the identity's value naming one.
 #[cfg(feature = "default")]
-static NOBODY: Login = Login {
-    user: String::new(),
-    password: String::new(),
-};
+static NOBODY: LazyLock<Login> = LazyLock::new(Login::default);
 
 #[cfg(feature = "default")]
 #[derive(Clone, Debug)]

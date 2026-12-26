@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use transport::error::{Result, TransportError, classify};
 use transport::pool::{Pooled, alive};
-use transport::{Login, socket};
+use transport::{Login, Zeroizing, login_line, socket};
 
 use crate::listing::{self, Stamp};
 use crate::reply::{self, Reply};
@@ -34,9 +34,9 @@ pub struct Client {
     #[cfg(feature = "tls")]
     secured: Option<tls::ClientSettings>,
     /// A command as it goes out, written whole here first so it leaves in
-    /// one write; kept for the next, and emptied once sent, so a `PASS`
-    /// leaves no password behind in it.
-    sent: Vec<u8>,
+    /// one write; kept for the next, emptied once sent, and wiped once the
+    /// `PASS` has gone out of it ([`login_line`]).
+    sent: Zeroizing<Vec<u8>>,
 }
 
 impl Client {
@@ -63,7 +63,7 @@ impl Client {
             listing: None,
             #[cfg(feature = "tls")]
             secured: None,
-            sent: Vec::new(),
+            sent: login_line(),
         };
         client.completion("the greeting")?;
         Ok(client)
@@ -111,7 +111,12 @@ impl Client {
     fn presented(&mut self, login: &Login) -> Result<()> {
         let user = self.command(format_args!("USER {}", login.user))?;
         if user.is_intermediate() {
-            self.completed(format_args!("PASS {}", login.password), "the login")?;
+            let admitted = self.completed(
+                format_args!("PASS {}", login.password.as_str()),
+                "the login",
+            );
+            self.sent = login_line();
+            admitted?;
         } else if !user.is_completion() {
             return Err(refused("the user", &user));
         }

@@ -29,7 +29,7 @@ impl FtpTransport {
     /// and no one where it presents none.
     fn own_login(&self) -> Check {
         self.login.as_ref().map_or_else(login::nobody, |own| {
-            login::only(own.user.clone(), own.password.clone())
+            login::only(own.user.clone(), own.password.as_str())
         })
     }
 }
