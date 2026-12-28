@@ -8,23 +8,31 @@ use std::io::{self, BufRead};
 use net::{ceiling, read};
 use transport::error::Result;
 
-/// The lines `reader` carries to its end, each under
-/// [`net::read::MAX_LINE`] and all of them, with what holding each takes,
+/// The lines `reader` carries to its end, each with its line end taken off:
+/// those that are UTF-8, and beside them, as far as each reads, those that
+/// are not, whose names no command could give back. Each is under
+/// [`net::read::MAX_LINE`], and all of them, with what holding each takes,
 /// under `most` bytes.
 ///
 /// # Errors
-/// Where the connection broke, a line is not UTF-8, or a line or the whole
-/// listing is over its ceiling.
-pub fn lines(reader: &mut impl BufRead, most: usize) -> Result<Vec<String>> {
-    let (mut lines, mut held) = (Vec::new(), 0usize);
-    while let Some(line) = read::line(reader)? {
+/// Where the connection broke, or a line or the whole listing is over its
+/// ceiling.
+pub fn lines(reader: &mut impl BufRead, most: usize) -> Result<(Vec<String>, Vec<String>)> {
+    let (mut lines, mut unreadable, mut held) = (Vec::new(), Vec::new(), 0usize);
+    let mut line = Vec::new();
+    while read::until(reader, b'\n', read::MAX_LINE, &mut line)? > 0 {
         held = held
             .saturating_add(size_of::<String>())
             .saturating_add(line.len());
         ceiling::within(held, most, "Xmip reads in one listing")?;
-        lines.push(line);
+        line.pop_if(|last| *last == b'\n');
+        line.pop_if(|last| *last == b'\r');
+        match String::from_utf8(std::mem::take(&mut line)) {
+            Ok(line) => lines.push(line),
+            Err(e) => unreadable.push(String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        }
     }
-    Ok(lines)
+    Ok((lines, unreadable))
 }
 
 /// What says a listed file is unchanged: its size and its modification
@@ -94,6 +102,13 @@ pub fn fact_line(line: &str) -> Option<Entry> {
     })
 }
 
+/// The name a line of `NLST` gives: past any folder the server writes before
+/// it.
+#[must_use]
+pub fn named(line: &str) -> &str {
+    line.rsplit_once('/').map_or(line, |(_, name)| name)
+}
+
 /// What a server lists: a file of its size, or a directory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
@@ -129,8 +144,6 @@ mod tests {
         let endless = lines(&mut io::BufReader::new(io::repeat(b'a')), usize::MAX)
             .expect_err("a line without an end");
         assert!(endless.message.contains("is over the"), "{endless}");
-        let named = lines(&mut &b"a.edi\r\nb.edi\n"[..], 1000).expect("two names");
-        assert_eq!(named, ["a.edi", "b.edi"]);
         // Empty lines take room as well.
         let whole = lines(&mut io::BufReader::new(io::repeat(b'\n')), 1000)
             .expect_err("a listing without an end");
@@ -145,6 +158,16 @@ mod tests {
         write_facts(&mut out, name, kind, modified).expect("written");
         let line = String::from_utf8(out).expect("text");
         line.trim_end().to_string()
+    }
+
+    #[test]
+    fn a_line_that_is_no_text_is_set_aside_and_the_rest_are_read() {
+        let mut listing = &b"type=file; a.edi\r\ntype=file; \xe5.edi\r\nin/b.edi\n"[..];
+        let (read, unreadable) = lines(&mut listing, 1000).expect("read");
+        assert_eq!(read, ["type=file; a.edi", "in/b.edi"]);
+        assert_eq!(unreadable, ["type=file; \u{fffd}.edi"]);
+        assert_eq!(named("in/b.edi"), "b.edi");
+        assert_eq!(named("b.edi"), "b.edi");
     }
 
     #[test]

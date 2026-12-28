@@ -102,7 +102,7 @@ use transport::claim::{Claimant, Claiming, Held, Site, Sited};
 #[cfg(feature = "default")]
 use transport::error::Result;
 #[cfg(feature = "default")]
-use transport::file_name::Naming;
+use transport::file_name::{FILE_NAME, Naming};
 #[cfg(feature = "default")]
 use transport::socket;
 #[cfg(feature = "default")]
@@ -261,8 +261,8 @@ impl FtpTransport {
     /// Send Location's, names its server alone. This transport's server is
     /// borrowed; only one a target names is written out.
     fn resolve<'a>(&'a self, target: &'a str) -> (Cow<'a, str>, &'a str) {
-        Target::under(Self::SCHEMES, target).map_or_else(
-            || (Cow::Borrowed(self.server.as_str()), target),
+        Target::under(Self::SCHEMES, target).map_or(
+            (Cow::Borrowed(self.server.as_str()), target),
             |named| {
                 let server = net::authority::with_default_port(named.authority(), PORT);
                 (Cow::Owned(server), named.path())
@@ -289,9 +289,15 @@ impl Transport for FtpTransport {
         transport::Waiting::Polled("a receive lists the directory and returns")
     }
 
+    /// The files a listing left where they lie ([`Claiming::turned_away`]).
+    fn turned_away(&self) -> transport::Turned {
+        self.claiming.turned_away()
+    }
+
     /// Every file in the directory that is finished, not refused as it
     /// lies, and won — listed and claimed on the control connection kept
-    /// for the server, logged in on the first receive — handed back unread.
+    /// for the server, logged in on the first receive — handed back unread,
+    /// observed under the name it was dropped with, which a send writes it by.
     /// Each body is the claimed file's `RETR`, read as the runtime asks, and
     /// its server's completion. The verdict decides what becomes of it:
     /// `Accepted` deletes it (`DELE`), `Refused` renames it back and
@@ -315,7 +321,9 @@ impl Transport for FtpTransport {
                         let told = self
                             .claiming
                             .acknowledgement(control.clone(), taken.claimed.clone());
-                        control.arrival(origin, taken.claimed, told)
+                        control
+                            .arrival(origin, taken.claimed, told)
+                            .observing(FILE_NAME, taken.dropped)
                     })
                     .collect())
             },
@@ -324,6 +332,10 @@ impl Transport for FtpTransport {
 
     fn sending(&self) -> transport::Sending {
         transport::Sending::Streamed("the data connection carries the body as it is read")
+    }
+
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Streamed("the data connection is read as the runtime asks")
     }
 
     /// STOR on the control connection kept for the server, logged in on
@@ -486,18 +498,13 @@ impl FtpTransport {
 
             /// The channel a login goes over: one TLS protects under FTPS.
             fn channel(&self) -> transport::Channel {
-                transport::Channel::protected_if(self.secured.is_some())
+                transport::presenting::channel_to(&self.server, self.secured.is_some())
             }
         }
         _ => {
             /// The channel a login goes over: clear, in a build without TLS.
-            #[expect(
-                clippy::unused_self,
-                reason = "the build with tls reads whether this transport speaks FTPS, and \
-                          both builds share one signature"
-            )]
             fn channel(&self) -> transport::Channel {
-                transport::Channel::clear()
+                transport::presenting::channel_to(&self.server, false)
             }
 
             /// An `ftps://` address, refused: this build carries no TLS.
@@ -695,6 +702,32 @@ mod tests {
             assert_eq!(taken.bytes, bytes.as_bytes());
         }
         assert_eq!(session.files().len(), 5, "none written over another");
+    }
+
+    #[test]
+    fn a_file_received_is_sent_on_under_its_own_name() {
+        use transport::file_name::received_as;
+        let far_end = FtpTransport::new("127.0.0.1:0").timing_out_after(secs(2));
+        let (listener, address) = far_end.bind().expect("binding");
+        let relay = std::thread::spawn(move || {
+            let near = FtpTransport::new(address)
+                .logging_in(fixture::login())
+                .timing_out_after(secs(2));
+            let taken = transport::arrived::one_arrival(settled(&near)?, "listed")?.taken()?;
+            let received = received_as(taken.observation(FILE_NAME));
+            let outgoing = transport::Outgoing::held(&taken.bytes).carrying(&received);
+            near.send_from("", outgoing.of_message("0199f0a1-7c2e"))
+        });
+        let files =
+            std::collections::BTreeMap::from([("order 1.edi".to_string(), b"UNB".to_vec())]);
+        let mut session = far_end
+            .accept_one(&listener, fixture::check())
+            .expect("accepting")
+            .with_files(files);
+        while session.next_event().expect("serving").is_some() {}
+        relay.join().expect("thread").expect("relayed");
+        let held: Vec<String> = session.files().keys().cloned().collect();
+        assert_eq!(held, ["order 1.edi"], "taken, then stored under its name");
     }
 
     #[test]

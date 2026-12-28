@@ -148,6 +148,11 @@ impl ClaimSite for Control {
             .collect())
     }
 
+    fn passed_over(&self) -> Vec<String> {
+        self.with(|client| Ok(std::mem::take(&mut client.passed_over)))
+            .unwrap_or_default()
+    }
+
     fn turns(&self) -> Result<Vec<String>> {
         Ok(self
             .with(Client::listing)?

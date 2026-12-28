@@ -5,11 +5,12 @@
 //! (`secure.rs`).
 
 use std::fmt;
-use std::io::{self, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
 use transport::error::{Result, TransportError, classify};
+use transport::one_line::one_line;
 use transport::pool::{Pooled, alive};
 use transport::{Login, Zeroizing, login_line, socket};
 
@@ -30,6 +31,8 @@ pub struct Client {
     timeout: Option<Duration>,
     /// Whether the server answers `MLSD`; asked once, by the first listing.
     listing: Option<bool>,
+    /// The files the last listing named in no UTF-8, as far as each reads.
+    pub(crate) passed_over: Vec<String>,
     /// The login's own TLS settings, where it speaks FTPS.
     #[cfg(feature = "tls")]
     secured: Option<tls::ClientSettings>,
@@ -61,6 +64,7 @@ impl Client {
             server: server.to_string(),
             timeout,
             listing: None,
+            passed_over: Vec::new(),
             #[cfg(feature = "tls")]
             secured: None,
             sent: login_line(),
@@ -127,24 +131,20 @@ impl Client {
     /// so each is flushed as it is written.
     ///
     /// # Errors
-    /// Where the control connection broke.
+    /// Where `command` holds a line end or a NUL, and nothing is sent, or the
+    /// control connection broke.
     pub fn command(&mut self, command: fmt::Arguments<'_>) -> Result<Reply> {
+        let failed = |e| classify("sending a command", &e);
         let sent = write!(self.sent, "{command}")
+            .map_err(failed)
+            .and_then(|()| one_line(&self.sent, "an ftp command"))
             .and_then(|()| {
-                if self
-                    .sent
-                    .iter()
-                    .any(|byte| matches!(byte, b'\r' | b'\n' | 0))
-                {
-                    return Err(io::Error::from(io::ErrorKind::InvalidInput));
-                }
                 self.sent.extend_from_slice(b"\r\n");
-                Ok(())
+                self.line.writer.write_all(&self.sent).map_err(failed)
             })
-            .and_then(|()| self.line.writer.write_all(&self.sent))
-            .and_then(|()| self.line.writer.flush());
+            .and_then(|()| self.line.writer.flush().map_err(failed));
         self.sent.clear();
-        sent.map_err(|e| classify("sending a command", &e))?;
+        sent?;
         reply::read(&mut self.line.reader)
     }
 
@@ -207,22 +207,21 @@ impl Client {
             Some(directory) => self.opened(format_args!("NLST {directory}"), "the listing")?,
             None => self.opened(format_args!("NLST"), "the listing")?,
         };
-        Ok(self
-            .listed(data)?
-            .into_iter()
-            .filter(|line| !line.is_empty())
-            .map(|line| match line.rsplit_once('/') {
-                Some((_, name)) => name.to_string(),
-                None => line,
-            })
-            .collect())
+        let (lines, unreadable) = self.listed(data)?;
+        let names = |lines: Vec<String>| {
+            let named = lines.iter().filter(|line| !line.is_empty());
+            named.map(|line| listing::named(line).to_string()).collect()
+        };
+        self.passed_over = names(unreadable);
+        Ok(names(lines))
     }
 
-    /// The lines a listing's data connection carries, read to its end, and
+    /// The lines a listing's data connection carries, read to its end, those
+    /// that are no UTF-8 beside the rest ([`listing::lines`]), and
     /// the server's completion after them, read either way so the control
     /// connection stays in step. A connection that broke is an error, never
     /// a shorter listing.
-    fn listed(&mut self, data: Data) -> Result<Vec<String>> {
+    fn listed(&mut self, data: Data) -> Result<(Vec<String>, Vec<String>)> {
         let lines = listing::lines(&mut BufReader::new(data), net::MAX_BODY);
         let completed = self.completion("the listing");
         lines.and_then(|lines| completed.map(|()| lines))
@@ -249,11 +248,14 @@ impl Client {
             if opened.is_preliminary() {
                 self.listing = Some(true);
                 let data = self.guarded(data)?;
-                return Ok(self
-                    .listed(data)?
-                    .iter()
-                    .filter_map(|line| listing::fact_line(line))
-                    .collect());
+                let (lines, unreadable) = self.listed(data)?;
+                let entries = |lines: Vec<String>| -> Vec<listing::Entry> {
+                    let read = lines.iter().filter_map(|line| listing::fact_line(line));
+                    read.collect()
+                };
+                let left = entries(unreadable).into_iter().filter(|entry| entry.file);
+                self.passed_over = left.map(|entry| entry.name).collect();
+                return Ok(entries(lines));
             }
             if opened.is_transient() {
                 return Err(refused("the listing", &opened));

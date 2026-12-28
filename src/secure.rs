@@ -17,6 +17,7 @@ use std::net::TcpStream;
 use std::sync::Arc;
 
 use tls::duplex::{Reading, Split, Writing, split};
+use transport::connected::nothing_ahead;
 use transport::error::Result;
 
 use crate::wire::{DataStream, Line};
@@ -33,8 +34,10 @@ fn guard(settings: &tls::ClientSettings, server: &str, socket: TcpStream) -> Res
 /// login's own (`tls::ClientSettings::login`).
 ///
 /// # Errors
-/// Where the handshake failed, the server's certificate among the reasons.
+/// Where the server said more in the clear than its answer, or the handshake
+/// failed, the server's certificate among the reasons.
 pub fn control(settings: &tls::ClientSettings, server: &str, line: Line) -> Result<Line> {
+    nothing_ahead(&line.reader)?;
     let socket = line.socket;
     let guarded = guard(settings, server, clone(&socket)?)?;
     Ok(over(split(guarded)?, socket))
@@ -70,8 +73,10 @@ pub fn data(
 /// guarded with `config`.
 ///
 /// # Errors
-/// Where the handshake failed.
+/// Where the client said more in the clear than `AUTH TLS`, or the handshake
+/// failed.
 pub fn answered(config: &Arc<tls::ServerConfig>, line: Line) -> Result<Line> {
+    nothing_ahead(&line.reader)?;
     let socket = line.socket;
     let guarded = tls::server(clone(&socket)?, Arc::clone(config))?;
     Ok(over(split(guarded)?, socket))
@@ -256,5 +261,59 @@ pub(crate) mod tests {
             .expect("stored, the Party's certificate presented");
         assert_eq!(store.read("order.edi").as_deref(), Some(&b"UNB+UNOC"[..]));
         serving.stop().expect("stopped");
+    }
+
+    /// What was said in the clear behind `AUTH TLS` is never lost to the
+    /// handshake nor taken for a command: the far end closes.
+    #[test]
+    fn a_client_that_says_more_than_auth_tls_in_the_clear_is_let_go() {
+        use std::io::{Read, Write};
+        let (server, _) = certificate();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bound");
+        let timeout = Some(std::time::Duration::from_secs(5));
+        let checks = (timeout, crate::fixture::check());
+        let serving = crate::serving(listener, crate::Store::default(), checks, Some(server))
+            .expect("serving");
+        let mut client =
+            transport::socket::connect_tcp(serving.address(), timeout).expect("connected");
+        client
+            .write_all(b"AUTH TLS\r\nNOOP\r\n")
+            .expect("both at once");
+        let mut said = String::new();
+        client.read_to_string(&mut said).expect("closed");
+        assert!(said.contains("234 "), "{said}");
+        assert!(!said.contains("200 "), "the command is not taken: {said}");
+        serving.stop().expect("stopped");
+    }
+
+    /// A server, or somebody on the path, that says more than its answer
+    /// before TLS is refused, its words never read as said inside TLS.
+    #[test]
+    fn a_server_that_says_more_than_its_answer_in_the_clear_is_refused() {
+        use std::io::{BufRead, Write};
+        use transport::Transport;
+        let (_, client) = certificate();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bound");
+        let address = listener.local_addr().expect("address").to_string();
+        let far = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accepted");
+            (&stream).write_all(b"220 ready\r\n").expect("greeted");
+            let mut asked = String::new();
+            std::io::BufReader::new(&stream)
+                .read_line(&mut asked)
+                .expect("asked");
+            (&stream)
+                .write_all(b"234 go\r\n230 logged in\r\n")
+                .expect("answered");
+            asked
+        });
+        let refused = crate::FtpTransport::new(address)
+            .logging_in(crate::fixture::login())
+            .timing_out_after(std::time::Duration::from_secs(5))
+            .secured(tls::ClientSettings::trusting(client).named("localhost"))
+            .send("order.edi", b"UNB")
+            .expect_err("more before TLS");
+        assert!(refused.message.contains("more before TLS"), "{refused}");
+        assert_eq!(far.join().expect("the server"), "AUTH TLS\r\n");
     }
 }
