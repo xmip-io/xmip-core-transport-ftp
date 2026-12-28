@@ -3,7 +3,29 @@
 //! (RFC 3659), from `MLSD`'s facts or from `SIZE` and `MDTM`, which write
 //! them alike, so the two compare.
 
-use std::io;
+use std::io::{self, BufRead};
+
+use net::{ceiling, read};
+use transport::error::Result;
+
+/// The lines `reader` carries to its end, each under
+/// [`net::read::MAX_LINE`] and all of them, with what holding each takes,
+/// under `most` bytes.
+///
+/// # Errors
+/// Where the connection broke, a line is not UTF-8, or a line or the whole
+/// listing is over its ceiling.
+pub fn lines(reader: &mut impl BufRead, most: usize) -> Result<Vec<String>> {
+    let (mut lines, mut held) = (Vec::new(), 0usize);
+    while let Some(line) = read::line(reader)? {
+        held = held
+            .saturating_add(size_of::<String>())
+            .saturating_add(line.len());
+        ceiling::within(held, most, "Xmip reads in one listing")?;
+        lines.push(line);
+    }
+    Ok(lines)
+}
 
 /// What says a listed file is unchanged: its size and its modification
 /// time, as the server writes them; either may be missing where the server
@@ -101,6 +123,20 @@ mod tests {
     use std::assert_matches;
 
     use super::*;
+
+    #[test]
+    fn a_line_or_a_listing_that_never_ends_is_refused_at_its_ceiling() {
+        let endless = lines(&mut io::BufReader::new(io::repeat(b'a')), usize::MAX)
+            .expect_err("a line without an end");
+        assert!(endless.message.contains("is over the"), "{endless}");
+        let named = lines(&mut &b"a.edi\r\nb.edi\n"[..], 1000).expect("two names");
+        assert_eq!(named, ["a.edi", "b.edi"]);
+        // Empty lines take room as well.
+        let whole = lines(&mut io::BufReader::new(io::repeat(b'\n')), 1000)
+            .expect_err("a listing without an end");
+        assert!(whole.message.contains("one listing"), "{whole}");
+        assert!(!whole.retryable, "{whole}");
+    }
 
     /// The line `write_facts` writes, its line end taken off as a client
     /// reads it.

@@ -5,7 +5,7 @@
 //! (`secure.rs`).
 
 use std::fmt;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufReader, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
@@ -223,10 +223,7 @@ impl Client {
     /// connection stays in step. A connection that broke is an error, never
     /// a shorter listing.
     fn listed(&mut self, data: Data) -> Result<Vec<String>> {
-        let lines = BufReader::new(data)
-            .lines()
-            .collect::<io::Result<Vec<String>>>()
-            .map_err(|e| classify("reading the listing", &e));
+        let lines = listing::lines(&mut BufReader::new(data), net::MAX_BODY);
         let completed = self.completion("the listing");
         lines.and_then(|lines| completed.map(|()| lines))
     }
