@@ -102,7 +102,7 @@ use transport::claim::{Claimant, Claiming, Held, Site, Sited};
 #[cfg(feature = "default")]
 use transport::error::Result;
 #[cfg(feature = "default")]
-use transport::file_name::{FILE_NAME, Naming};
+use transport::file_name::Naming;
 #[cfg(feature = "default")]
 use transport::socket;
 #[cfg(feature = "default")]
@@ -323,7 +323,7 @@ impl Transport for FtpTransport {
                             .acknowledgement(control.clone(), taken.claimed.clone());
                         control
                             .arrival(origin, taken.claimed, told)
-                            .observing(FILE_NAME, taken.dropped)
+                            .named(taken.dropped)
                     })
                     .collect())
             },
@@ -714,7 +714,7 @@ mod tests {
                 .logging_in(fixture::login())
                 .timing_out_after(secs(2));
             let taken = transport::arrived::one_arrival(settled(&near)?, "listed")?.taken()?;
-            let received = received_as(taken.observation(FILE_NAME));
+            let received = received_as(taken.observation(transport::file_name::FILE_NAME));
             let outgoing = transport::Outgoing::held(&taken.bytes).carrying(&received);
             near.send_from("", outgoing.of_message("0199f0a1-7c2e"))
         });
