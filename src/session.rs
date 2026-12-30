@@ -13,7 +13,7 @@
 //! answers `AUTH TLS`, `PBSZ` and `PROT` (RFC 4217). A login is admitted
 //! only where the check the session is handed (`net::login::Check`) admits
 //! the user `USER` named and the password `PASS` gave — it links no
-//! authenticator; the System Tests' check is `authenticate/password`'s — and
+//! authenticator; the System Tests' check is `identity/password`'s — and
 //! `anonymous` and `ftp` are refused before any check is asked. Until a
 //! login is admitted every command but `USER`, `PASS`, `AUTH`, `PBSZ`,
 //! `PROT`, `NOOP` and `QUIT` is answered 530. Until 2026-11-01 any
