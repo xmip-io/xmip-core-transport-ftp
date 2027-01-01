@@ -139,6 +139,10 @@ impl Pooled for Control {
 impl ClaimSite for Control {
     type Stamp = Stamp;
 
+    fn modified(&self, stamp: &Stamp) -> Option<i128> {
+        stamp.modified_at()
+    }
+
     fn listed(&self) -> Result<Vec<Listed<Stamp>>> {
         Ok(self
             .with(Client::listing)?

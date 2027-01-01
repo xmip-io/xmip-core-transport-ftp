@@ -50,6 +50,25 @@ impl Stamp {
     pub fn of(size: Option<String>, modified: Option<String>) -> Option<Self> {
         (size.is_some() || modified.is_some()).then_some(Self { size, modified })
     }
+
+    /// When it was last written, in nanoseconds since the Unix epoch: the
+    /// server's `time-val`, `20261004080000` or `20261004080000.250`, which is
+    /// UTC (RFC 3659 section 2.3). Nothing where it gave none, or no time.
+    #[must_use]
+    pub fn modified_at(&self) -> Option<i128> {
+        let text = self.modified.as_deref()?;
+        let part = |from: usize, to: usize| text.get(from..to);
+        codec::civil::read_rfc3339(&format!(
+            "{}-{}-{}T{}:{}:{}{}Z",
+            part(0, 4)?,
+            part(4, 6)?,
+            part(6, 8)?,
+            part(8, 10)?,
+            part(10, 12)?,
+            part(12, 14)?,
+            text.get(14..)?
+        ))
+    }
 }
 
 /// One entry of a listing.
@@ -180,6 +199,10 @@ mod tests {
             file.stamp,
             Stamp::of(Some("12".into()), Some("20261013120000".into()))
         );
+        let at = |modified: &str| Stamp::of(None, Some(modified.into()))?.modified_at();
+        assert_eq!(at("20261004080000"), Some(1_791_100_800_000_000_000));
+        assert_eq!(at("20261004080000.250"), Some(1_791_100_800_250_000_000));
+        assert_eq!(at("1"), None, "no time");
         let turn = fact_line(&written("a.xmip-claim", Kind::Directory, "1")).expect("a directory");
         assert!(!turn.file);
         assert_matches!(fact_line("type=cdir; ."), None);

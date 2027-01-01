@@ -324,6 +324,7 @@ impl Transport for FtpTransport {
                         control
                             .arrival(origin, taken.claimed, told)
                             .named(taken.dropped)
+                            .written_at(taken.modified)
                     })
                     .collect())
             },
